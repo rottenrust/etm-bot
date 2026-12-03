@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -406,6 +407,7 @@ class MiniAppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         invitation = await response.json()
         self.assertIn("start=", invitation["botLink"])
+        self.assertIn("startapp=invite_", invitation["miniAppLink"])
 
         response = await self.request("GET", "/api/me", 301)
         self.assertEqual(response.status, 200)
@@ -414,13 +416,93 @@ class MiniAppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, "success")
         self.assertEqual(member.family_id, "default")
 
+    async def test_signed_invite_preview_profile_and_single_use(self) -> None:
+        profile = {"name": " Лена ", "heroId": "hero-03"}
+        response = await self.request("PATCH", "/api/me", 101, json={"name": "Павел", "heroId": "hero-08"})
+        self.assertEqual(response.status, 200)
+        code = (await (await self.request("POST", "/api/family/invite", 101, json={})).json())["code"]
+        invitation = "invite_" + code
+        response = await self.request("GET", "/api/family/invite/preview?code=" + code, 301)
+        self.assertEqual(response.status, 404)
+        response = await self.request("GET", "/api/family/invite/preview", 301, start_param=invitation)
+        self.assertEqual(await response.json(), {"status": "ready", "inviter": {"name": "Павел", "heroId": "hero-08"}})
+        no_profile = await self.request("POST", "/api/family/invite/accept", 301, start_param=invitation, json={})
+        self.assertEqual((await no_profile.json())["status"], "profile_required")
+        requests = await asyncio.gather(*[
+            self.request("POST", "/api/family/invite/accept", chat_id, start_param=invitation, json={"profile": profile})
+            for chat_id in (301, 302)
+        ])
+        results = [await response.json() for response in requests]
+        self.assertEqual({result["status"] for result in results}, {"success", "used"})
+        accepted = next(result["me"] for result in results if result["status"] == "success")
+        self.assertEqual(accepted["user"]["name"], "Лена")
+        self.assertEqual(accepted["user"]["heroId"], "hero-03")
+        retry = await self.request("POST", "/api/family/invite/accept", accepted["user"]["chatId"], start_param=invitation, json={})
+        self.assertEqual((await retry.json())["status"], "already_member")
+
+    async def test_family_transfer_requires_confirmation_and_passes_ownership(self) -> None:
+        ticket = await self.request("POST", "/api/family/invite", 201, json={})
+        invitation = "invite_" + (await ticket.json())["code"]
+        previous_task = self.tasks.add_task(chat_id=101, text="Семейное дело", deadline=None)
+        data = {"profile": {"name": "Павел", "heroId": "hero-20"}}
+        response = await self.request("POST", "/api/family/invite/accept", 101, start_param=invitation, json=data)
+        self.assertEqual((await response.json())["status"], "transfer")
+        self.assertEqual(self.families.get_family_owner_chat_id("default"), 101)
+        response = await self.request(
+            "POST", "/api/family/invite/accept", 101, start_param=invitation,
+            json={**data, "transferFrom": "default"},
+        )
+        self.assertEqual((await response.json())["status"], "success")
+        self.assertEqual(self.families.get_family_owner_chat_id("default"), 102)
+        self.assertEqual(self.families.get_family_id_for_chat(101), self.other_member.family_id)
+        response = await self.request("POST", f"/api/tasks/{previous_task.id}/complete", 101)
+        self.assertEqual(response.status, 404)
+        response = await self.request("POST", "/api/family/invite", 102, json={})
+        invitation = "invite_" + (await response.json())["code"]
+        denied = await self.request("GET", "/api/family/invite/preview", 102, start_param=invitation)
+        self.assertEqual((await denied.json())["status"], "already_member")
+        denied = await self.request("GET", "/api/family/invite/preview", 102, start_param="invite_00000000")
+        self.assertEqual((await denied.json())["status"], "invalid")
+        response = await self.request("POST", "/api/family/invite", 201, json={})
+        invitation = "invite_" + (await response.json())["code"]
+        denied = await self.request("GET", "/api/family/invite/preview", 102, start_param=invitation)
+        self.assertEqual((await denied.json())["status"], "sole_owner")
+
+    async def test_reschedule_calendar_recurrence_and_reminder_across_midnight(self) -> None:
+        deadline = get_today_moscow() + timedelta(days=2)
+        payload = {
+            "text": "Полить цветы", "note": "Синие", "deadline": deadline.isoformat(),
+            "deadlineTime": "00:30", "reminderEnabled": True, "recurrence": "daily",
+            "reminderOffsetMinutes": 60,
+        }
+        response = await self.request("POST", "/api/tasks", 101, json=payload)
+        self.assertEqual(response.status, 201)
+        task = (await response.json())["task"]
+        moved = deadline + timedelta(days=1)
+        response = await self.request("PATCH", f"/api/tasks/{task['id']}/deadline", 102, json={"deadline": moved.isoformat()})
+        updated = (await response.json())["task"]
+        self.assertEqual((updated["deadlineTime"], updated["reminderOffsetMinutes"], updated["note"]), ("00:30", 60, "Синие"))
+        start = datetime.combine(moved - timedelta(days=1), clock_time(23, 29), tzinfo=MOSCOW_TIMEZONE)
+        self.assertEqual(self.tasks.get_next_timed_deadline_at(start), start + timedelta(minutes=1))
+        self.assertFalse(self.tasks.list_timed_due_tasks_by_family(start))
+        self.assertEqual(self.tasks.list_timed_due_tasks_by_family(start + timedelta(minutes=1))["default"][0].id, task["id"])
+        query = "/api/calendar?from=" + deadline.isoformat() + "&to=" + moved.isoformat()
+        self.assertEqual(await (await self.request("GET", query, 101)).json(), {"dates": [moved.isoformat()]})
+        self.assertEqual(await (await self.request("GET", query, 201)).json(), {"dates": []})
+        completed = await self.request("POST", f"/api/tasks/{task['id']}/complete", 102)
+        self.assertEqual((await completed.json())["task"]["completedByChatId"], 102)
+        retry = await self.request("POST", f"/api/tasks/{task['id']}/complete", 101)
+        self.assertEqual((await retry.json())["task"]["completedByChatId"], 102)
+        next_task, = self.tasks.list_tasks_by_family("default")
+        self.assertEqual((next_task.deadline, next_task.reminder_offset_minutes), (moved + timedelta(days=1), 60))
+
     async def request(self, method: str, path: str, chat_id: int, **kwargs):
         headers = dict(kwargs.pop("headers", {}))
-        headers["X-Telegram-Init-Data"] = signed_init_data(chat_id)
+        headers["X-Telegram-Init-Data"] = signed_init_data(chat_id, kwargs.pop("start_param", None))
         return await self.client.request(method, path, headers=headers, **kwargs)
 
 
-def signed_init_data(chat_id: int) -> str:
+def signed_init_data(chat_id: int, start_param: str | None = None) -> str:
     fields = {
         "auth_date": str(int(time.time())),
         "user": json.dumps(
@@ -428,6 +510,8 @@ def signed_init_data(chat_id: int) -> str:
             separators=(",", ":"),
         ),
     }
+    if start_param is not None:
+        fields["start_param"] = start_param
     check_string = "\n".join(f"{key}={fields[key]}" for key in sorted(fields))
     secret = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
     fields["hash"] = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()

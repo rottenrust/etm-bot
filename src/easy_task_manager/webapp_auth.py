@@ -23,6 +23,7 @@ class WebAppIdentity:
     chat_id: int
     name: str
     username: str | None = None
+    start_param: str | None = None
 
 
 def validate_init_data(
@@ -87,7 +88,9 @@ def validate_init_data(
 
     name = _display_name(user)
     username = str(user.get("username") or "").strip() or None
-    return WebAppIdentity(chat_id=chat_id, name=name, username=username)
+    return WebAppIdentity(
+        chat_id=chat_id, name=name, username=username, start_param=pairs.get("start_param")
+    )
 
 
 def _safe_int(value: object) -> int | None:

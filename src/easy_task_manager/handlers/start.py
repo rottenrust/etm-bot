@@ -126,7 +126,6 @@ from easy_task_manager.recurrence import (
     RECURRENCE_DAILY,
     RECURRENCE_MONTHLY,
     RECURRENCE_WEEKLY,
-    calculate_next_deadline,
     get_recurrence_label,
 )
 from easy_task_manager.start_contract import (
@@ -310,31 +309,6 @@ async def _notify_snooze_updated(message: Message, task: Task) -> None:
         message=message,
         actor_chat_id=message.chat.id,
         text=build_task_snoozed_notification(author_name, task),
-    )
-
-
-def _create_next_recurring_task(task: Task) -> Optional[Task]:
-    if task.deadline is None or task.recurrence is None:
-        return None
-    next_deadline = calculate_next_deadline(
-        deadline=task.deadline,
-        recurrence=task.recurrence,
-        today=get_today_moscow(),
-        anchor_day=task.recurrence_anchor_day,
-    )
-    if next_deadline is None:
-        return None
-    return task_storage.add_task(
-        chat_id=task.chat_id,
-        text=task.text,
-        deadline=next_deadline,
-        deadline_time=task.deadline_time,
-        family_id=task.family_id,
-        list_id=task.list_id,
-        recurrence=task.recurrence,
-        recurrence_anchor_day=task.recurrence_anchor_day,
-        note=task.note,
-        reminder_enabled=task.reminder_enabled,
     )
 
 
@@ -2164,16 +2138,17 @@ async def handle_task_done_callback(callback: CallbackQuery) -> None:
         callback.data,
         TASK_DONE_CALLBACK_PREFIX,
     )
-    completed_task, changed = (
-        task_storage.complete_task_once_by_family(
+    completed_task, changed, next_recurring_task = (
+        task_storage.complete_task_and_schedule_next(
             family_id=_get_message_family_id(callback.message) or DEFAULT_FAMILY_ID,
             task_id=task_id,
+            completed_by_chat_id=callback.message.chat.id,
+            today=get_today_moscow(),
         )
         if task_id is not None
-        else (None, False)
+        else (None, False, None)
     )
     if completed_task is not None and changed:
-        next_recurring_task = _create_next_recurring_task(completed_task)
         wake_reminder_scheduler("task_done")
         await callback.message.answer(text=TASK_DONE_TEXT)
         if next_recurring_task is not None and next_recurring_task.deadline is not None:

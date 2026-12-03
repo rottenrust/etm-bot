@@ -19,6 +19,7 @@ from easy_task_manager.deadline_utils import MOSCOW_TIMEZONE, get_today_moscow
 from easy_task_manager.family_storage import JsonFamilyStorage
 from easy_task_manager.keyboards import build_start_keyboard
 from easy_task_manager.reminder_contract import (
+    build_advance_reminder_text,
     build_exact_deadline_reminder_text,
     build_evening_reminder_text,
     build_morning_reminder_text,
@@ -115,10 +116,13 @@ async def send_timed_due_task_reminders(
     sent_count = 0
 
     for family_id, tasks in due_tasks_by_family.items():
-        text = build_exact_deadline_reminder_text(
-            tasks,
-            list_titles=_get_task_list_titles(family_id=family_id),
-        )
+        list_titles = _get_task_list_titles(family_id=family_id)
+        at_deadline = [task for task in tasks if not task.reminder_offset_minutes]
+        in_advance = [task for task in tasks if task.reminder_offset_minutes]
+        text = "\n\n".join(filter(None, (
+            build_exact_deadline_reminder_text(at_deadline, list_titles),
+            build_advance_reminder_text(in_advance, list_titles),
+        )))
         if not text:
             continue
 
@@ -146,6 +150,7 @@ async def send_timed_due_task_reminders(
                 family_id=family_id,
                 task_ids=[task.id for task in tasks],
                 notified_at=local_now,
+                expected_tasks=tasks,
             )
             sent_count += family_sent_count
             logger.info(

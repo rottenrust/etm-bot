@@ -5,18 +5,20 @@ from __future__ import annotations
 import json
 import os
 import threading
-from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from easy_task_manager.recurrence import (
+    calculate_next_deadline,
     get_recurrence_anchor_day,
     normalize_recurrence,
 )
 
 DEFAULT_FAMILY_ID = "default"
 DEFAULT_TASK_LIST_ID = "general"
+REMINDER_OFFSETS = (0, 15, 60)
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
 _FILE_LOCKS_GUARD = threading.Lock()
 
@@ -40,6 +42,17 @@ class Task:
     note: Optional[str] = None
     reminder_enabled: bool = True
     completed_at: Optional[datetime] = None
+    reminder_offset_minutes: int = 0
+    completed_by_chat_id: Optional[int] = None
+
+    def reminder_at(self, reference: datetime) -> Optional[datetime]:
+        if self.deadline is None or self.deadline_time is None or not self.reminder_enabled:
+            return None
+        deadline_at = datetime.combine(self.deadline, self.deadline_time, tzinfo=reference.tzinfo)
+        try:
+            return deadline_at - timedelta(minutes=self.reminder_offset_minutes)
+        except OverflowError:
+            return deadline_at
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -64,6 +77,8 @@ class Task:
             else None,
             "note": self.note,
             "reminder_enabled": self.reminder_enabled,
+            "reminder_offset_minutes": self.reminder_offset_minutes,
+            "completed_by_chat_id": self.completed_by_chat_id,
             "completed_at": self.completed_at.isoformat()
             if self.completed_at
             else None,
@@ -94,32 +109,36 @@ class JsonTaskStorage:
         recurrence_anchor_day: Optional[int] = None,
         note: Optional[str] = None,
         reminder_enabled: bool = True,
+        reminder_offset_minutes: int = 0,
     ) -> Task:
-        tasks = self._read_raw_tasks()
-        next_id = max((task["id"] for task in tasks), default=0) + 1
-        normalized_recurrence = normalize_recurrence(recurrence) if deadline else None
-        normalized_anchor_day = get_recurrence_anchor_day(
-            normalized_recurrence,
-            deadline,
-            anchor_day=recurrence_anchor_day,
-        )
-        task = Task(
-            id=next_id,
-            family_id=family_id,
-            list_id=list_id,
-            chat_id=chat_id,
-            text=text,
-            deadline=deadline,
-            deadline_time=deadline_time if deadline is not None else None,
-            created_at=datetime.now(timezone.utc),
-            recurrence=normalized_recurrence,
-            recurrence_anchor_day=normalized_anchor_day,
-            note=note,
-            reminder_enabled=reminder_enabled if deadline_time is not None else False,
-        )
-        tasks.append(task.to_dict())
-        self._write_raw_tasks(tasks)
-        return task
+        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        with _get_file_lock(self.file_path):
+            tasks = self._read_raw_tasks()
+            next_id = max((task["id"] for task in tasks), default=0) + 1
+            normalized_recurrence = normalize_recurrence(recurrence) if deadline else None
+            normalized_anchor_day = get_recurrence_anchor_day(
+                normalized_recurrence,
+                deadline,
+                anchor_day=recurrence_anchor_day,
+            )
+            task = Task(
+                id=next_id,
+                family_id=family_id,
+                list_id=list_id,
+                chat_id=chat_id,
+                text=text,
+                deadline=deadline,
+                deadline_time=deadline_time if deadline is not None else None,
+                created_at=datetime.now(timezone.utc),
+                recurrence=normalized_recurrence,
+                recurrence_anchor_day=normalized_anchor_day,
+                note=note,
+                reminder_enabled=reminder_enabled if deadline_time is not None else False,
+                reminder_offset_minutes=reminder_offset_minutes,
+            )
+            tasks.append(task.to_dict())
+            self._write_raw_tasks_unlocked(tasks)
+            return task
 
     def get_task_by_family(
         self,
@@ -299,7 +318,8 @@ class JsonTaskStorage:
                 or not task.reminder_enabled
             ):
                 continue
-            if (task.deadline, task.deadline_time) > (local_now.date(), local_now.time()):
+            reminder_at = task.reminder_at(local_now)
+            if reminder_at is None or reminder_at > local_now:
                 continue
             grouped.setdefault(task.family_id, []).append(task)
 
@@ -323,7 +343,8 @@ class JsonTaskStorage:
                 or not task.reminder_enabled
             ):
                 continue
-            if (task.deadline, task.deadline_time) > (local_now.date(), local_now.time()):
+            reminder_at = task.reminder_at(local_now)
+            if reminder_at is None or reminder_at > local_now:
                 continue
             grouped.setdefault(task.chat_id, []).append(task)
 
@@ -347,12 +368,8 @@ class JsonTaskStorage:
                 or not task.reminder_enabled
             ):
                 continue
-            candidate = datetime.combine(
-                task.deadline,
-                task.deadline_time,
-                tzinfo=local_now.tzinfo,
-            )
-            if candidate <= local_now:
+            candidate = task.reminder_at(local_now)
+            if candidate is None or candidate <= local_now:
                 continue
             if next_deadline_at is None or candidate < next_deadline_at:
                 next_deadline_at = candidate
@@ -363,23 +380,36 @@ class JsonTaskStorage:
         family_id: str,
         task_ids: Sequence[int],
         notified_at: datetime,
+        *,
+        expected_tasks: Sequence[Task] | None = None,
     ) -> int:
-        """Mark exact deadline notifications as sent for family tasks."""
+        """Mark delivered reminders if the pending schedule still matches."""
         task_id_set = set(task_ids)
         if not task_id_set:
             return 0
 
-        tasks = self._read_raw_tasks()
-        updated_count = 0
-        for raw_task in tasks:
-            task = _task_from_dict(raw_task)
-            if task is None or task.family_id != family_id or task.id not in task_id_set:
-                continue
-            raw_task["deadline_notified_at"] = notified_at.isoformat()
-            updated_count += 1
+        expected = {task.id: task for task in expected_tasks} if expected_tasks is not None else None
+        with _get_file_lock(self.file_path):
+            tasks = self._read_raw_tasks()
+            updated_count = 0
+            for raw_task in tasks:
+                task = _task_from_dict(raw_task)
+                if task is None or task.family_id != family_id or task.id not in task_id_set:
+                    continue
+                if expected is not None:
+                    previous = expected.get(task.id)
+                    if (
+                        previous is None
+                        or task.completed_at is not None
+                        or (task.deadline, task.deadline_time, task.reminder_enabled, task.reminder_offset_minutes)
+                        != (previous.deadline, previous.deadline_time, previous.reminder_enabled, previous.reminder_offset_minutes)
+                    ):
+                        continue
+                raw_task["deadline_notified_at"] = notified_at.isoformat()
+                updated_count += 1
 
-        if updated_count:
-            self._write_raw_tasks(tasks)
+            if updated_count:
+                self._write_raw_tasks_unlocked(tasks)
         return updated_count
 
     def mark_deadline_notifications_sent(
@@ -412,32 +442,38 @@ class JsonTaskStorage:
         task_id: int,
         deadline: Optional[date],
         deadline_time: Optional[time] = None,
+        *,
+        keep_existing_time: bool = False,
     ) -> Optional[Task]:
-        """Update deadline for a task belonging to a specific family."""
-        tasks = self._read_raw_tasks()
+        with _get_file_lock(self.file_path):
+            """Update deadline for a task belonging to a specific family."""
+            tasks = self._read_raw_tasks()
 
-        for raw_task in tasks:
-            task = _task_from_dict(raw_task)
-            if task is None or task.family_id != family_id or task.id != task_id:
-                continue
+            for raw_task in tasks:
+                task = _task_from_dict(raw_task)
+                if task is None or task.family_id != family_id or task.id != task_id:
+                    continue
 
-            raw_task["deadline"] = deadline.isoformat() if deadline else None
-            raw_task["deadline_time"] = (
-                deadline_time.strftime("%H:%M") if deadline and deadline_time else None
-            )
-            raw_task["deadline_notified_at"] = None
-            if deadline is None:
-                raw_task["recurrence"] = None
-                raw_task["recurrence_anchor_day"] = None
-            elif normalize_recurrence(raw_task.get("recurrence")):
-                raw_task["recurrence_anchor_day"] = get_recurrence_anchor_day(
-                    normalize_recurrence(raw_task.get("recurrence")),
-                    deadline,
+                if keep_existing_time:
+                    deadline_time = task.deadline_time
+                raw_task["deadline"] = deadline.isoformat() if deadline else None
+                raw_task["deadline_time"] = (
+                    deadline_time.strftime("%H:%M") if deadline and deadline_time else None
                 )
-            self._write_raw_tasks(tasks)
-            return _task_from_dict(raw_task)
+                if (task.deadline, task.deadline_time) != (deadline, deadline_time):
+                    raw_task["deadline_notified_at"] = None
+                if deadline is None:
+                    raw_task["recurrence"] = None
+                    raw_task["recurrence_anchor_day"] = None
+                elif task.recurrence and task.deadline != deadline:
+                    raw_task["recurrence_anchor_day"] = get_recurrence_anchor_day(
+                        normalize_recurrence(raw_task.get("recurrence")),
+                        deadline,
+                    )
+                self._write_raw_tasks_unlocked(tasks)
+                return _task_from_dict(raw_task)
 
-        return None
+            return None
 
     def update_task_by_family(
         self,
@@ -449,40 +485,46 @@ class JsonTaskStorage:
         list_id: Optional[str] = None,
         note: Optional[str] = None,
         reminder_enabled: Optional[bool] = None,
+        reminder_offset_minutes: Optional[int] = None,
+        recurrence: Optional[str] = None,
+        update_recurrence: bool = False,
     ) -> Optional[Task]:
-        """Update editable fields for a family task."""
-        tasks = self._read_raw_tasks()
+        with _get_file_lock(self.file_path):
+            """Update editable fields for a family task."""
+            tasks = self._read_raw_tasks()
 
-        for raw_task in tasks:
-            task = _task_from_dict(raw_task)
-            if task is None or task.family_id != family_id or task.id != task_id:
-                continue
+            for raw_task in tasks:
+                task = _task_from_dict(raw_task)
+                if task is None or task.family_id != family_id or task.id != task_id:
+                    continue
 
-            if text is not None:
-                raw_task["text"] = text
-            if list_id is not None:
-                raw_task["list_id"] = list_id
-            raw_task["deadline"] = deadline.isoformat() if deadline else None
-            raw_task["deadline_time"] = (
-                deadline_time.strftime("%H:%M") if deadline and deadline_time else None
-            )
-            raw_task["deadline_notified_at"] = None
-            raw_task["note"] = note
-            raw_task["reminder_enabled"] = (
-                bool(reminder_enabled) if deadline and deadline_time else False
-            )
-            if deadline is None:
-                raw_task["recurrence"] = None
-                raw_task["recurrence_anchor_day"] = None
-            elif normalize_recurrence(raw_task.get("recurrence")):
-                raw_task["recurrence_anchor_day"] = get_recurrence_anchor_day(
-                    normalize_recurrence(raw_task.get("recurrence")),
-                    deadline,
+                if text is not None:
+                    raw_task["text"] = text
+                if list_id is not None:
+                    raw_task["list_id"] = list_id
+                raw_task["deadline"] = deadline.isoformat() if deadline else None
+                raw_task["deadline_time"] = (
+                    deadline_time.strftime("%H:%M") if deadline and deadline_time else None
                 )
-            self._write_raw_tasks(tasks)
-            return _task_from_dict(raw_task)
+                raw_task["note"] = note
+                enabled = bool(reminder_enabled and deadline and deadline_time)
+                offset = reminder_offset_minutes if reminder_offset_minutes is not None else task.reminder_offset_minutes
+                raw_task["reminder_enabled"] = enabled
+                raw_task["reminder_offset_minutes"] = offset
+                if (task.deadline, task.deadline_time, task.reminder_enabled, task.reminder_offset_minutes) != (
+                    deadline, deadline_time, enabled, offset
+                ):
+                    raw_task["deadline_notified_at"] = None
+                new_recurrence = normalize_recurrence(recurrence) if update_recurrence else task.recurrence
+                if deadline is None:
+                    new_recurrence = None
+                raw_task["recurrence"] = new_recurrence
+                if (task.recurrence, task.deadline) != (new_recurrence, deadline):
+                    raw_task["recurrence_anchor_day"] = get_recurrence_anchor_day(new_recurrence, deadline)
+                self._write_raw_tasks_unlocked(tasks)
+                return _task_from_dict(raw_task)
 
-        return None
+            return None
 
     def update_task_list_by_family(
         self,
@@ -628,22 +670,57 @@ class JsonTaskStorage:
         family_id: str,
         task_id: int,
         completed_at: Optional[datetime] = None,
+        completed_by_chat_id: Optional[int] = None,
     ) -> tuple[Optional[Task], bool]:
         """Complete once and report whether this call changed the task."""
-        lock = _get_file_lock(self.file_path)
-        with lock:
+        task, changed, _ = self.complete_task_and_schedule_next(
+            family_id, task_id, completed_by_chat_id, completed_at=completed_at
+        )
+        return task, changed
+
+    def complete_task_and_schedule_next(
+        self,
+        family_id: str,
+        task_id: int,
+        completed_by_chat_id: Optional[int],
+        *,
+        today: Optional[date] = None,
+        completed_at: Optional[datetime] = None,
+    ) -> tuple[Optional[Task], bool, Optional[Task]]:
+        """Complete a task and persist its next occurrence in the same write."""
+        with _get_file_lock(self.file_path):
             tasks = self._read_raw_tasks()
             for raw_task in tasks:
                 task = _task_from_dict(raw_task)
                 if task is None or task.family_id != family_id or task.id != task_id:
                     continue
                 if task.completed_at is not None:
-                    return task, False
-                raw_task["completed_at"] = (completed_at or datetime.now(timezone.utc)).isoformat()
+                    return task, False, None
+                now = completed_at or datetime.now(timezone.utc)
+                raw_task["completed_at"] = now.isoformat()
+                raw_task["completed_by_chat_id"] = completed_by_chat_id
                 raw_task["deadline_notified_at"] = None
+                next_task = None
+                if today is not None and task.deadline and task.recurrence:
+                    next_deadline = calculate_next_deadline(
+                        deadline=task.deadline, recurrence=task.recurrence, today=today,
+                        anchor_day=task.recurrence_anchor_day,
+                    )
+                    if next_deadline is not None:
+                        next_task = replace(
+                            task,
+                            id=max(record["id"] for record in tasks) + 1,
+                            deadline=next_deadline,
+                            created_at=now,
+                            deadline_notified_at=None,
+                            snoozed_until=None,
+                            completed_at=None,
+                            completed_by_chat_id=None,
+                        )
+                        tasks.append(next_task.to_dict())
                 self._write_raw_tasks_unlocked(tasks)
-                return _task_from_dict(raw_task), True
-        return None, False
+                return _task_from_dict(raw_task), True, next_task
+        return None, False, None
 
     def delete_tasks_by_family(self, family_id: str) -> int:
         """Delete every task belonging to a specific family."""
@@ -735,6 +812,8 @@ def _task_from_dict(raw: Dict[str, Any]) -> Optional[Task]:
         )
         note = str(raw["note"]) if raw.get("note") is not None else None
         reminder_enabled = bool(raw.get("reminder_enabled", True))
+        reminder_offset = raw.get("reminder_offset_minutes", 0)
+        completed_by = raw.get("completed_by_chat_id")
         raw_completed_at = raw.get("completed_at")
         completed_at = (
             datetime.fromisoformat(str(raw_completed_at))
@@ -775,6 +854,8 @@ def _task_from_dict(raw: Dict[str, Any]) -> Optional[Task]:
         note=note,
         reminder_enabled=reminder_enabled,
         completed_at=completed_at,
+        reminder_offset_minutes=reminder_offset if type(reminder_offset) is int and reminder_offset in REMINDER_OFFSETS else 0,
+        completed_by_chat_id=completed_by if type(completed_by) is int and completed_by > 0 else None,
     )
 
 

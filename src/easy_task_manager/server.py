@@ -18,7 +18,7 @@ from easy_task_manager.config import (
     get_task_lists_file_path,
     get_tasks_file_path,
 )
-from easy_task_manager.family_storage import JsonFamilyStorage
+from easy_task_manager.family_storage import FamilyProfile, JsonFamilyStorage
 from easy_task_manager.mini_app_service import (
     MiniAppAccessError,
     MiniAppForbiddenError,
@@ -27,7 +27,8 @@ from easy_task_manager.mini_app_service import (
     MiniAppUser,
 )
 from easy_task_manager.task_list_storage import JsonTaskListStorage
-from easy_task_manager.task_storage import JsonTaskStorage
+from easy_task_manager.recurrence import VALID_RECURRENCES
+from easy_task_manager.task_storage import REMINDER_OFFSETS, JsonTaskStorage
 from easy_task_manager.webapp_auth import WebAppAuthError, validate_init_data
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,10 @@ def create_app(
         user = _current_user(request)
         return web.json_response(service.get_me(user))
 
+    async def update_profile(request: web.Request) -> web.Response:
+        user = _current_user(request)
+        return web.json_response(service.update_profile(user, _profile_payload(await _json_object(request))))
+
     async def home(request: web.Request) -> web.Response:
         user = _current_user(request)
         mode = request.query.get("mode", "nearest")
@@ -89,6 +94,17 @@ def create_app(
         if mode == "calendar" and selected_date == date.max:
             raise web.HTTPBadRequest(text="date must leave room for the next day")
         return web.json_response(service.get_home(user, mode=mode, selected_date=selected_date))
+
+    async def calendar(request: web.Request) -> web.Response:
+        user = _current_user(request)
+        try:
+            start = _parse_date(request.query.get("from"), "from")
+            end = _parse_date(request.query.get("to"), "to")
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error)) from error
+        if start is None or end is None or not 0 <= (end - start).days < 42:
+            raise web.HTTPBadRequest(text="Calendar range must contain 1 to 42 days")
+        return web.json_response(service.calendar_marks(user, start, end))
 
     async def lists(request: web.Request) -> web.Response:
         user = _current_user(request)
@@ -111,13 +127,31 @@ def create_app(
     async def update_task(request: web.Request) -> web.Response:
         user = _current_user(request)
         task_id = _path_id(request, "task_id")
-        payload = _task_payload(await _json_object(request))
-        return web.json_response(await service.update_task(user=user, task_id=task_id, **payload))
+        body = await _json_object(request)
+        payload = _task_payload(body)
+        return web.json_response(await service.update_task(
+            user=user, task_id=task_id, update_recurrence="recurrence" in body, **payload
+        ))
 
     async def complete_task(request: web.Request) -> web.Response:
         user = _current_user(request)
         task_id = _path_id(request, "task_id")
         return web.json_response(await service.complete_task(user=user, task_id=task_id))
+
+    async def reschedule_task(request: web.Request) -> web.Response:
+        user = _current_user(request)
+        task_id = _path_id(request, "task_id")
+        payload = await _json_object(request)
+        try:
+            deadline = _parse_date(payload.get("deadline"), "deadline")
+            deadline_time = _parse_time(payload.get("deadlineTime"))
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error)) from error
+        if deadline is None:
+            raise web.HTTPBadRequest(text="deadline is required")
+        return web.json_response(await service.reschedule_task(
+            user, task_id, deadline, deadline_time, keep_time="deadlineTime" not in payload
+        ))
 
     async def delete_task(request: web.Request) -> web.Response:
         user = _current_user(request)
@@ -131,6 +165,21 @@ def create_app(
     async def invite(request: web.Request) -> web.Response:
         user = _current_user(request)
         return web.json_response(await service.create_invite(user))
+
+    async def preview_invite(request: web.Request) -> web.Response:
+        return web.json_response(service.preview_invite(_current_user(request)))
+
+    async def accept_invite(request: web.Request) -> web.Response:
+        user = _current_user(request)
+        payload = await _json_object(request)
+        raw_profile = payload.get("profile")
+        if raw_profile is not None and not isinstance(raw_profile, dict):
+            raise web.HTTPBadRequest(text="profile must be an object")
+        profile = _profile_payload(raw_profile) if raw_profile is not None else None
+        transfer_from = payload.get("transferFrom")
+        if transfer_from is not None and not isinstance(transfer_from, str):
+            raise web.HTTPBadRequest(text="transferFrom must be a family ID")
+        return web.json_response(await service.accept_invite(user, profile, transfer_from))
 
     async def remove_member(request: web.Request) -> web.Response:
         user = _current_user(request)
@@ -160,15 +209,20 @@ def create_app(
 
     app.router.add_get("/healthz", health)
     app.router.add_get("/api/me", me)
+    app.router.add_patch("/api/me", update_profile)
     app.router.add_get("/api/home", home)
+    app.router.add_get("/api/calendar", calendar)
     app.router.add_get("/api/lists", lists)
     app.router.add_post("/api/lists", enable_preset)
     app.router.add_post("/api/tasks", create_task)
     app.router.add_patch("/api/tasks/{task_id:\\d+}", update_task)
+    app.router.add_patch("/api/tasks/{task_id:\\d+}/deadline", reschedule_task)
     app.router.add_post("/api/tasks/{task_id:\\d+}/complete", complete_task)
     app.router.add_delete("/api/tasks/{task_id:\\d+}", delete_task)
     app.router.add_get("/api/family", family)
     app.router.add_post("/api/family/invite", invite)
+    app.router.add_get("/api/family/invite/preview", preview_invite)
+    app.router.add_post("/api/family/invite/accept", accept_invite)
     app.router.add_delete("/api/family/members/{chat_id:\\d+}", remove_member)
     app.router.add_route("*", "/api", unknown_api)
     app.router.add_route("*", "/api/{tail:.*}", unknown_api)
@@ -185,10 +239,12 @@ def _current_user(request: web.Request) -> MiniAppUser:
         identity = validate_init_data(init_data=init_data, bot_token=token)
     except (WebAppAuthError, RuntimeError) as error:
         raise web.HTTPUnauthorized(text="Telegram initData is invalid or expired") from error
+    invitation = re.fullmatch(r"invite_([A-Z0-9]{8})", identity.start_param or "")
     return MiniAppUser(
         chat_id=identity.chat_id,
         name=identity.name,
         username=identity.username,
+        invite_code=invitation.group(1) if invitation else None,
     )
 
 
@@ -250,6 +306,14 @@ def _task_payload(payload: dict[str, Any]) -> dict[str, Any]:
         raise web.HTTPBadRequest(text="reminderEnabled must be boolean")
     if deadline is None and deadline_time is not None:
         raise web.HTTPBadRequest(text="deadlineTime requires a deadline")
+    recurrence = payload.get("recurrence")
+    if recurrence is not None and (
+        not isinstance(recurrence, str) or recurrence not in VALID_RECURRENCES or deadline is None
+    ):
+        raise web.HTTPBadRequest(text="recurrence must be daily, weekly or monthly and requires a deadline")
+    offset = payload.get("reminderOffsetMinutes")
+    if "reminderOffsetMinutes" in payload and (type(offset) is not int or offset not in REMINDER_OFFSETS):
+        raise web.HTTPBadRequest(text="reminderOffsetMinutes must be 0, 15 or 60")
     return {
         "text": text.strip(),
         "deadline": deadline,
@@ -257,7 +321,19 @@ def _task_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "list_id": list_id,
         "note": note.strip() or None if isinstance(note, str) else None,
         "reminder_enabled": reminder_enabled,
+        "recurrence": recurrence,
+        "reminder_offset_minutes": offset,
     }
+
+
+def _profile_payload(payload: dict[str, Any]) -> FamilyProfile:
+    name = payload.get("name")
+    hero_id = payload.get("heroId")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 64 or len(name.strip().splitlines()) != 1:
+        raise web.HTTPBadRequest(text="Имя должно содержать от 1 до 64 символов в одной строке.")
+    if not isinstance(hero_id, str) or not re.fullmatch(r"hero-(0[1-9]|1\d|20)", hero_id):
+        raise web.HTTPBadRequest(text="Выберите героя из списка.")
+    return FamilyProfile(name=name.strip(), hero_id=hero_id)
 
 
 def _parse_date(value: Any, field: str) -> Optional[date]:

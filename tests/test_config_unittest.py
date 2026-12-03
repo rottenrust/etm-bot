@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from easy_task_manager.config import (
@@ -55,7 +56,7 @@ class FamilyConfigTests(unittest.TestCase):
 
     def test_get_reminder_state_file_path_uses_env_override(self) -> None:
         with patch.dict("os.environ", {"REMINDER_STATE_FILE": "custom/state.json"}):
-            self.assertEqual(str(get_reminder_state_file_path()), "custom/state.json")
+            self.assertEqual(get_reminder_state_file_path(), Path("custom/state.json"))
 
     def test_get_reminder_state_file_path_uses_data_default(self) -> None:
         with patch.dict("os.environ", {}, clear=True):
@@ -66,7 +67,7 @@ class FamilyConfigTests(unittest.TestCase):
 
     def test_get_families_file_path_uses_env_override(self) -> None:
         with patch.dict("os.environ", {"FAMILIES_FILE": "custom/families.json"}):
-            self.assertEqual(str(get_families_file_path()), "custom/families.json")
+            self.assertEqual(get_families_file_path(), Path("custom/families.json"))
 
     def test_get_families_file_path_uses_data_default(self) -> None:
         with patch.dict("os.environ", {}, clear=True):
@@ -74,7 +75,7 @@ class FamilyConfigTests(unittest.TestCase):
 
     def test_get_task_lists_file_path_uses_env_override(self) -> None:
         with patch.dict("os.environ", {"TASK_LISTS_FILE": "custom/task_lists.json"}):
-            self.assertEqual(str(get_task_lists_file_path()), "custom/task_lists.json")
+            self.assertEqual(get_task_lists_file_path(), Path("custom/task_lists.json"))
 
     def test_get_task_lists_file_path_uses_data_default(self) -> None:
         with patch.dict("os.environ", {}, clear=True):

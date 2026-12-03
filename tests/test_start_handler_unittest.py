@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, patch
 
+from easy_task_manager.deadline_utils import get_today_moscow
 from easy_task_manager.add_task_contract import (
     ASK_DEADLINE_TIME_TEXT,
     CUSTOM_DEADLINE_INVALID_TEXT,
@@ -1379,8 +1380,8 @@ class StartHandlerTests(unittest.IsolatedAsyncioTestCase):
         )
 
         with patch(
-            "easy_task_manager.handlers.start.task_storage.complete_task_once_by_family",
-            return_value=(completed_task, True),
+            "easy_task_manager.handlers.start.task_storage.complete_task_and_schedule_next",
+            return_value=(completed_task, True, None),
         ) as complete_mock, patch(
             "easy_task_manager.handlers.start.task_list_storage.get_task_list",
             return_value=SimpleNamespace(id="general", title="Общий"),
@@ -1393,7 +1394,9 @@ class StartHandlerTests(unittest.IsolatedAsyncioTestCase):
             await handle_task_done_callback(callback=callback)
 
         callback.answer.assert_awaited_once()
-        complete_mock.assert_called_once_with(family_id="default", task_id=1)
+        complete_mock.assert_called_once_with(
+            family_id="default", task_id=1, completed_by_chat_id=200, today=get_today_moscow()
+        )
         wake_mock.assert_called_once_with("task_done")
         self.assertEqual(message.answer.await_count, 3)
         self.assertEqual(message.answer.await_args_list[0].kwargs["text"], TASK_DONE_TEXT)
@@ -1428,12 +1431,9 @@ class StartHandlerTests(unittest.IsolatedAsyncioTestCase):
         )
 
         with patch(
-            "easy_task_manager.handlers.start.task_storage.complete_task_once_by_family",
-            return_value=(completed_task, True),
-        ), patch(
-            "easy_task_manager.handlers.start.task_storage.add_task",
-            return_value=next_task,
-        ) as add_mock, patch(
+            "easy_task_manager.handlers.start.task_storage.complete_task_and_schedule_next",
+            return_value=(completed_task, True, next_task),
+        ) as complete_mock, patch(
             "easy_task_manager.handlers.start.task_list_storage.get_task_list",
             return_value=SimpleNamespace(id="general", title="Общий"),
         ), patch(
@@ -1447,17 +1447,8 @@ class StartHandlerTests(unittest.IsolatedAsyncioTestCase):
         ):
             await handle_task_done_callback(callback=callback)
 
-        add_mock.assert_called_once_with(
-            chat_id=200,
-            text="Оплатить интернет",
-            deadline=date(2026, 7, 25),
-            deadline_time=None,
-            family_id="default",
-            list_id="general",
-            recurrence="monthly",
-            recurrence_anchor_day=25,
-            note=None,
-            reminder_enabled=True,
+        complete_mock.assert_called_once_with(
+            family_id="default", task_id=1, completed_by_chat_id=200, today=date(2026, 6, 25)
         )
         self.assertEqual(message.answer.await_args_list[0].kwargs["text"], TASK_DONE_TEXT)
         self.assertEqual(

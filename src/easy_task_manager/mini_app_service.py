@@ -10,13 +10,20 @@ from easy_task_manager.action_notifications import (
     MessageSender,
     build_task_deleted_notification,
     build_family_member_removed_notification,
+    build_family_member_joined_notification,
     build_task_created_notification,
     build_task_done_notification,
+    build_task_deadline_updated_notification,
     send_family_action_notification,
 )
 from easy_task_manager.deadline_utils import get_now_moscow, get_today_moscow, get_tomorrow_moscow
-from easy_task_manager.family_storage import FamilyMember, JsonFamilyStorage
-from easy_task_manager.recurrence import calculate_next_deadline
+from easy_task_manager.family_storage import (
+    JOIN_INVITE_ALREADY_MEMBER,
+    JOIN_INVITE_SUCCESS,
+    FamilyMember,
+    FamilyProfile,
+    JsonFamilyStorage,
+)
 from easy_task_manager.task_list_storage import (
     DEFAULT_TASK_LIST_ID,
     TASK_LIST_PRESETS,
@@ -34,6 +41,7 @@ class MiniAppUser:
     chat_id: int
     name: str
     username: Optional[str] = None
+    invite_code: Optional[str] = None
 
 
 class MiniAppAccessError(RuntimeError):
@@ -66,14 +74,48 @@ class MiniAppService:
     def get_me(self, user: MiniAppUser) -> dict[str, object]:
         family_id = self._get_family_id_or_none(user.chat_id)
         member = self.family_storage.get_member(chat_id=user.chat_id)
+        profile = self.family_storage.get_profile(user.chat_id)
         return {
             "user": {
                 "chatId": user.chat_id,
-                "name": member.name if member else user.name,
+                "name": profile.name if profile else member.name if member else user.name,
                 "username": user.username,
+                "heroId": profile.hero_id if profile else None,
             },
             "familyId": family_id,
             "hasFamily": family_id is not None,
+            "hasInvite": user.invite_code is not None,
+        }
+
+    def update_profile(self, user: MiniAppUser, profile: FamilyProfile) -> dict[str, object]:
+        if not self.family_storage.update_profile(user.chat_id, profile):
+            raise MiniAppAccessError("Для настройки профиля вступите в семью.")
+        return self.get_me(user)
+
+    def preview_invite(self, user: MiniAppUser) -> dict[str, object]:
+        if not user.invite_code:
+            raise MiniAppNotFoundError("Приглашение не найдено.")
+        status, inviter = self.family_storage.preview_invite(user.chat_id, user.invite_code)
+        profile = self.family_storage.get_profile(inviter.chat_id) if inviter else None
+        return {
+            "status": status,
+            "inviter": {"name": inviter.name, "heroId": profile.hero_id if profile else None} if inviter else None,
+        }
+
+    async def accept_invite(
+        self, user: MiniAppUser, profile: Optional[FamilyProfile], transfer_from: Optional[str]
+    ) -> dict[str, object]:
+        if not user.invite_code:
+            raise MiniAppNotFoundError("Приглашение не найдено.")
+        status, member = self.family_storage.join_family_by_invite(
+            chat_id=user.chat_id, name=user.name, code=user.invite_code,
+            profile=profile, transfer_from=transfer_from, mini_app=True,
+        )
+        if status == JOIN_INVITE_SUCCESS and member:
+            await self._notify(user.chat_id, member.family_id, build_family_member_joined_notification(member.name))
+        return {
+            "status": status,
+            "me": self.get_me(user) if status in {JOIN_INVITE_SUCCESS, JOIN_INVITE_ALREADY_MEMBER} else None,
         }
 
     def create_family(self, user: MiniAppUser) -> dict[str, object]:
@@ -158,6 +200,7 @@ class MiniAppService:
         return {
             "mode": mode,
             "today": today.isoformat(),
+            "hasAnyTasks": bool(tasks),
             "selectedDate": (selected_date or today).isoformat(),
             "stats": {
                 "today": today_count,
@@ -170,6 +213,14 @@ class MiniAppService:
             ),
             "sections": sections,
         }
+
+    def calendar_marks(self, user: MiniAppUser, start: date, end: date) -> dict[str, object]:
+        family_id = self._get_family_id(user.chat_id)
+        tasks = self.task_storage.list_tasks_by_family(family_id, now=get_now_moscow(), include_completed=True)
+        return {"dates": sorted({
+            task.deadline.isoformat() for task in tasks
+            if task.deadline is not None and start <= task.deadline <= end
+        })}
 
     def list_categories(self, user: MiniAppUser) -> dict[str, object]:
         family_id = self._get_family_id(user.chat_id)
@@ -214,6 +265,8 @@ class MiniAppService:
         list_id: str,
         note: Optional[str],
         reminder_enabled: bool,
+        recurrence: Optional[str] = None,
+        reminder_offset_minutes: Optional[int] = None,
     ) -> dict[str, object]:
         family_id = self._get_family_id(user.chat_id)
         task_list = self._get_task_list_or_default(family_id, list_id)
@@ -226,6 +279,8 @@ class MiniAppService:
             list_id=task_list.id,
             note=note,
             reminder_enabled=reminder_enabled,
+            recurrence=recurrence,
+            reminder_offset_minutes=reminder_offset_minutes or 0,
         )
         await self._notify(
             user.chat_id,
@@ -245,6 +300,9 @@ class MiniAppService:
         list_id: str,
         note: Optional[str],
         reminder_enabled: bool,
+        recurrence: Optional[str] = None,
+        reminder_offset_minutes: Optional[int] = None,
+        update_recurrence: bool = False,
     ) -> dict[str, object]:
         family_id = self._get_family_id(user.chat_id)
         task_list = self._get_task_list_or_default(family_id, list_id)
@@ -257,6 +315,9 @@ class MiniAppService:
             list_id=task_list.id,
             note=note,
             reminder_enabled=reminder_enabled,
+            recurrence=recurrence,
+            update_recurrence=update_recurrence,
+            reminder_offset_minutes=reminder_offset_minutes,
         )
         if task is None:
             raise MiniAppNotFoundError("Task not found.")
@@ -268,16 +329,32 @@ class MiniAppService:
         wake_reminder_scheduler("mini_app_task_updated")
         return {"task": serialize_task(task, {task_list.id: task_list.title})}
 
+    async def reschedule_task(
+        self, user: MiniAppUser, task_id: int, deadline: date, deadline_time: Optional[time], keep_time: bool
+    ) -> dict[str, object]:
+        family_id = self._get_family_id(user.chat_id)
+        task = self.task_storage.update_task_deadline_by_family(
+            family_id, task_id, deadline, deadline_time, keep_existing_time=keep_time
+        )
+        if task is None:
+            raise MiniAppNotFoundError("Дело не найдено.")
+        await self._notify(
+            user.chat_id, family_id, build_task_deadline_updated_notification(self._member_name(user), task)
+        )
+        wake_reminder_scheduler("mini_app_task_rescheduled")
+        return {"task": serialize_task(task, {})}
+
     async def complete_task(self, user: MiniAppUser, task_id: int) -> dict[str, object]:
         family_id = self._get_family_id(user.chat_id)
-        task, changed = self.task_storage.complete_task_once_by_family(
+        task, changed, _ = self.task_storage.complete_task_and_schedule_next(
             family_id=family_id,
             task_id=task_id,
+            completed_by_chat_id=user.chat_id,
+            today=get_today_moscow(),
         )
         if task is None:
             raise MiniAppNotFoundError("Task not found.")
         if changed:
-            self._create_next_recurring_task(task)
             await self._notify(
                 user.chat_id,
                 family_id,
@@ -313,11 +390,12 @@ class MiniAppService:
         family_id = self._get_family_id(user.chat_id)
         owner_chat_id = self.family_storage.get_family_owner_chat_id(family_id=family_id)
         members = self.family_storage.list_family_members(family_id=family_id)
+        profiles = self.family_storage.get_profiles([member.chat_id for member in members])
         return {
             "familyId": family_id,
             "ownerChatId": owner_chat_id,
             "canManageMembers": owner_chat_id == user.chat_id,
-            "members": [serialize_member(member) for member in members],
+            "members": [serialize_member(member, profiles.get(member.chat_id)) for member in members],
         }
 
     async def create_invite(self, user: MiniAppUser) -> dict[str, object]:
@@ -326,15 +404,17 @@ class MiniAppService:
         if invite is None:
             raise MiniAppAccessError("Family not found.")
         bot_link = None
+        mini_app_link = None
         if self.bot is not None and hasattr(self.bot, "get_me"):
             try:
                 bot_user = await self.bot.get_me()
                 username = getattr(bot_user, "username", None)
                 if username:
                     bot_link = f"https://t.me/{username}?start={invite.code}"
+                    mini_app_link = f"https://t.me/{username}?startapp=invite_{invite.code}"
             except Exception:
                 bot_link = None
-        return {"code": invite.code, "botLink": bot_link}
+        return {"code": invite.code, "botLink": bot_link, "miniAppLink": mini_app_link}
 
     async def remove_family_member(self, user: MiniAppUser, chat_id: int) -> dict[str, object]:
         family_id = self._get_family_id(user.chat_id)
@@ -382,30 +462,6 @@ class MiniAppService:
             raise MiniAppNotFoundError("Category not found.")
         return task_list
 
-    def _create_next_recurring_task(self, task: Task) -> Optional[Task]:
-        if task.deadline is None or task.recurrence is None:
-            return None
-        next_deadline = calculate_next_deadline(
-            deadline=task.deadline,
-            recurrence=task.recurrence,
-            today=get_today_moscow(),
-            anchor_day=task.recurrence_anchor_day,
-        )
-        if next_deadline is None:
-            return None
-        return self.task_storage.add_task(
-            chat_id=task.chat_id,
-            text=task.text,
-            deadline=next_deadline,
-            deadline_time=task.deadline_time,
-            family_id=task.family_id,
-            list_id=task.list_id,
-            recurrence=task.recurrence,
-            recurrence_anchor_day=task.recurrence_anchor_day,
-            note=task.note,
-            reminder_enabled=task.reminder_enabled,
-        )
-
     async def _notify(self, actor_chat_id: int, family_id: str, text: str) -> None:
         if self.bot is None:
             return
@@ -434,7 +490,9 @@ def serialize_task(task: Task, list_titles: dict[str, str]) -> dict[str, object]
         "listTitle": list_titles.get(task.list_id),
         "note": task.note,
         "reminderEnabled": task.reminder_enabled,
+        "reminderOffsetMinutes": task.reminder_offset_minutes,
         "completedAt": task.completed_at.isoformat() if task.completed_at else None,
+        "completedByChatId": task.completed_by_chat_id,
         "recurrence": task.recurrence,
         "recurrenceAnchorDay": task.recurrence_anchor_day,
         "snoozedUntil": task.snoozed_until.isoformat() if task.snoozed_until else None,
@@ -454,11 +512,12 @@ def serialize_task_list(
     }
 
 
-def serialize_member(member: FamilyMember) -> dict[str, object]:
+def serialize_member(member: FamilyMember, profile: Optional[FamilyProfile] = None) -> dict[str, object]:
     return {
         "chatId": member.chat_id,
         "familyId": member.family_id,
         "name": member.name,
+        "heroId": profile.hero_id if profile else None,
         "joinedAt": member.joined_at.isoformat(),
     }
 

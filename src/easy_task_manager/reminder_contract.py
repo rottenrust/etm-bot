@@ -50,6 +50,14 @@ def build_exact_deadline_reminder_text(
     return _build_reminder_text(header=header, tasks=tasks, list_titles=list_titles)
 
 
+def build_advance_reminder_text(
+    tasks: Sequence[Task],
+    list_titles: Mapping[str, str] | None = None,
+) -> str:
+    header = "Напоминание о задаче:" if len(tasks) == 1 else "Напоминание о задачах:"
+    return _build_reminder_text(header=header, tasks=tasks, list_titles=list_titles)
+
+
 def _build_reminder_text(
     header: str,
     tasks: Sequence[Task],

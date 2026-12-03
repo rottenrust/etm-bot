@@ -1,0 +1,214 @@
+import { useRef, useState } from "react";
+import {
+  addDays, normalizeTime, relativeDate, reminderLabel, type Category, type Recurrence,
+  type ReminderOffset, type Task, type TaskDraft, type Theme,
+} from "./model";
+import { categoryArt, Confirm, Img, Modal, PaperButton } from "./ui";
+
+const repeatOptions: { value: Recurrence | null; label: string }[] = [
+  { value: null, label: "Не повторять" }, { value: "daily", label: "Каждый день" },
+  { value: "weekly", label: "Каждую неделю" }, { value: "monthly", label: "Каждый месяц" },
+];
+const reminderOptions: { value: ReminderOffset; label: string }[] = [
+  { value: 0, label: "В указанное время" }, { value: 15, label: "За 15 минут" }, { value: 60, label: "За час" },
+];
+
+function ChoiceMenu<T extends string | number | null>({ label, options, value, open, onToggle, choose, theme, disabled }: {
+  label: string; options: { value: T; label: string; icon?: string }[]; value: T; open: boolean; onToggle: () => void;
+  choose: (value: T) => void; theme: Theme; disabled?: boolean;
+}) {
+  const active = options.find((option) => option.value === value);
+  return <div className="choice-menu">
+    <button className="form-line line-button" type="button" aria-expanded={open} aria-label={label + ": " + (active?.label ?? "")} onClick={onToggle} disabled={disabled}>
+      {active?.icon ? <><Img name={active.icon} theme={theme} />{active.label}</> : <>{label}<span>{active?.label}</span></>}
+      <Img name="chevron" theme={theme} />
+    </button>
+    {open && <div className="choice-options">
+      {options.map((option) => <button key={String(option.value)} type="button" onClick={() => choose(option.value)} aria-pressed={option.value === value}>
+        {option.icon && <Img name={option.icon} theme={theme} />}{option.label}
+        {option.value === value && <span>Выбрано</span>}
+      </button>)}
+    </div>}
+  </div>;
+}
+
+function DateField({ deadline, today, change, theme }: { deadline: string | null; today: string; change: (value: string | null) => void; theme: Theme }) {
+  const [fallback, setFallback] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const tomorrow = addDays(today, 1);
+  const custom = !!deadline && deadline !== today && deadline !== tomorrow;
+  function showPicker() {
+    try {
+      if (typeof inputRef.current?.showPicker === "function") {
+        inputRef.current.showPicker();
+        return;
+      }
+    } catch {
+      // Some mobile WebViews require interacting with the visible input.
+    }
+    setFallback(true);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }
+  return <fieldset className="date-field">
+    <legend>Когда?</legend>
+    <div className="date-choices">
+      <button type="button" aria-pressed={!deadline} onClick={() => change(null)}>Без срока</button>
+      <button type="button" aria-pressed={deadline === today} onClick={() => change(today)}>Сегодня</button>
+      <button type="button" aria-pressed={deadline === tomorrow} onClick={() => change(tomorrow)}>Завтра</button>
+      <button type="button" aria-pressed={custom} aria-describedby={custom ? "custom-date" : undefined} onClick={showPicker}>Дата</button>
+    </div>
+    <input ref={inputRef} className={fallback ? "native-date shown" : "native-date"} type="date" aria-label="Выберите дату"
+      tabIndex={fallback ? 0 : -1} value={deadline ?? today} min={deadline && deadline < today ? deadline : today}
+      onChange={(event) => { if (event.currentTarget.value) change(event.currentTarget.value); }} />
+    {custom && <small id="custom-date"><Img name="calendar" theme={theme} />{relativeDate(deadline, today)}</small>}
+  </fieldset>;
+}
+
+export function TaskForm({ task, defaultCategory, categories, today, theme, onSave, onDelete, close, busy, example }: {
+  task: Task | null; defaultCategory: string; categories: Category[]; today: string; theme: Theme;
+  onSave: (draft: TaskDraft) => void; onDelete?: () => void; close: () => void; busy: boolean; example?: string;
+}) {
+  const [text, setText] = useState(task?.text ?? "");
+  const [deadline, setDeadline] = useState<string | null>(task?.deadline ?? null);
+  const [clock, setClock] = useState(task?.deadlineTime ?? "");
+  const [recurrence, setRecurrence] = useState<Recurrence | null>(task?.recurrence ?? null);
+  const [enabled, setEnabled] = useState(Boolean(task?.reminderEnabled && task.deadlineTime));
+  const [offset, setOffset] = useState<ReminderOffset>(task?.reminderOffsetMinutes ?? (task ? 0 : 15));
+  const [listId, setListId] = useState(task?.listId ?? defaultCategory);
+  const [note, setNote] = useState(task?.note ?? "");
+  const [noteOpen, setNoteOpen] = useState(Boolean(task?.note));
+  const [menu, setMenu] = useState<"repeat" | "reminder" | "category" | null>(null);
+  const [validation, setValidation] = useState("");
+  const [notificationHint, setNotificationHint] = useState("");
+  const [confirm, setConfirm] = useState(false);
+  const clockRef = useRef<HTMLInputElement>(null);
+  const normalized = normalizeTime(clock);
+  const draft: TaskDraft = {
+    text: text.trim(), deadline, deadlineTime: normalized || null, recurrence, reminderEnabled: enabled && Boolean(deadline && normalized),
+    reminderOffsetMinutes: offset, listId, note: note.trim() || null,
+  };
+  const changed = !task || Object.entries(draft).some(([field, value]) => {
+    if (field === "reminderOffsetMinutes") return Boolean(value !== (task.reminderOffsetMinutes ?? 0));
+    return value !== task[field as keyof Task];
+  });
+  const toggle = (name: typeof menu) => setMenu(menu === name ? null : name);
+
+  function changeDate(value: string | null) {
+    setDeadline(value);
+    if (!value) {
+      setClock("");
+      setEnabled(false);
+      setRecurrence(null);
+      setValidation("");
+    }
+  }
+
+  return <Modal title={task ? "Редактировать дело" : "Добавить дело"} theme={theme} close={close}>
+    <form className="task-form" onSubmit={(event) => {
+      event.preventDefault();
+      if (normalized === null) {
+        setValidation("Введите время от 00:00 до 23:59.");
+        clockRef.current?.focus();
+      } else if (draft.text && changed && !busy) onSave(draft);
+    }}>
+      <label className="field-title" htmlFor="task-text">Что нужно сделать?</label>
+      <input id="task-text" className="form-line title-input" placeholder="Например, полить цветы" maxLength={200} required
+        value={text} onChange={(event) => setText(event.currentTarget.value)} />
+      {example && !text && <button className="text-button training-example" type="button" onClick={() => { setText(example); setDeadline(today); }}>Подставить «{example}»</button>}
+      <DateField deadline={deadline} today={today} change={changeDate} theme={theme} />
+      <label className="form-line line-button time-field" htmlFor="task-time">
+        <Img name="time" theme={theme} />Время
+        <input ref={clockRef} id="task-time" type="text" inputMode="numeric" autoComplete="off" maxLength={5} aria-label="Время" placeholder="Не указано"
+          value={clock} aria-invalid={Boolean(validation)} aria-describedby={validation ? "time-error" : undefined}
+          onChange={(event) => {
+            const value = event.currentTarget.value.replace(/[^\d:]/g, "").slice(0, 5);
+            if (value && !deadline) setDeadline(today);
+            if (!value) setEnabled(false);
+            setClock(value);
+            setValidation("");
+          }} onBlur={() => {
+            if (normalized === null) setValidation("Введите время от 00:00 до 23:59.");
+            else setClock(normalized);
+          }} />
+      </label>
+      {validation && <p className="field-error" id="time-error" role="alert">{validation}</p>}
+      <ChoiceMenu theme={theme} label="Повтор" options={repeatOptions} value={recurrence} open={menu === "repeat"}
+        onToggle={() => toggle("repeat")} disabled={!deadline} choose={(value) => { setRecurrence(value); setMenu(null); }} />
+      <button type="button" className="form-line line-button reminder-switch" aria-pressed={enabled} disabled={!deadline || !normalized} onClick={() => {
+        const telegram = window.Telegram?.WebApp;
+        if (!enabled && !example && telegram?.initDataUnsafe?.user?.allows_write_to_pm === false) {
+          telegram.requestWriteAccess?.((granted) => setNotificationHint(granted ? "" : "Чтобы получать уведомления лично, разреши боту писать тебе."));
+        }
+        setEnabled(!enabled);
+        if (enabled && menu === "reminder") setMenu(null);
+      }}><Img name="bell" theme={theme} />Напомнить <span className="switch-track" /></button>
+      {enabled && deadline && normalized && <div className="reminder-settings">
+        <ChoiceMenu theme={theme} label="За сколько" options={reminderOptions} value={offset} open={menu === "reminder"}
+          onToggle={() => toggle("reminder")} choose={(value) => { setOffset(value); setMenu(null); }} />
+        <small>Уведомление {reminderLabel(deadline, normalized, offset).includes(" в ") ? "" : "в "}{reminderLabel(deadline, normalized, offset)}</small>
+        {notificationHint && <small role="status">{notificationHint}</small>}
+      </div>}
+      <p className="field-title category-label">Категория</p>
+      <ChoiceMenu theme={theme} label="Категория" options={categories.map(({ id, title }) => ({ value: id, label: title, icon: categoryArt(id) }))}
+        value={listId} open={menu === "category"} onToggle={() => toggle("category")} choose={(value) => { setListId(value); setMenu(null); }} />
+      {noteOpen ? <label className="note-label" htmlFor="task-note">Заметка<textarea id="task-note" maxLength={500}
+        value={note} onChange={(event) => setNote(event.currentTarget.value)} /></label>
+        : <button className="line-button add-note" type="button" onClick={() => setNoteOpen(true)}><Img name="add-note" theme={theme} />Добавить заметку</button>}
+      <div className="form-actions">
+        <PaperButton type="submit" disabled={!draft.text || !changed || busy}>{task ? "Сохранить изменения" : "Добавить дело"}</PaperButton>
+        {onDelete && <button className="text-button danger-text" type="button" onClick={() => setConfirm(true)}>Удалить дело</button>}
+      </div>
+    </form>
+    {confirm && onDelete && <Confirm title="Удалить дело?" theme={theme} close={() => setConfirm(false)} busy={busy} confirm={onDelete}>
+      {task?.text}
+    </Confirm>}
+  </Modal>;
+}
+
+export function TaskDetails({ task, today, theme, edit, move, close }: {
+  task: Task; today: string; theme: Theme; edit: () => void; move: () => void; close: () => void;
+}) {
+  const category = task.listTitle ?? (task.listId === "general" ? "Общий" : "Категория");
+  return <Modal title={task.text} theme={theme} close={close}>
+    <div className="task-details">
+      <div className="line-button"><Img name={categoryArt(task.listId)} theme={theme} />{category}</div>
+      <div className="form-line line-button"><Img name="time" theme={theme} />
+        {[relativeDate(task.deadline, today), task.deadlineTime].filter(Boolean).join(", ")}
+        {!task.completedAt && <button className="text-button details-move" onClick={move}>Перенести</button>}
+      </div>
+      {task.recurrence && <p className="form-line">{repeatOptions.find((entry) => entry.value === task.recurrence)?.label}</p>}
+      {task.note && <p className="form-line task-note-display">{task.note}</p>}
+      <button className="text-button details-edit" onClick={edit}>Редактировать</button>
+    </div>
+  </Modal>;
+}
+
+export function MoveTask({ task, today, theme, busy, close, move }: {
+  task: Task; today: string; theme: Theme; busy: boolean; close: () => void;
+  move: (date: string, time?: string | null) => void;
+}) {
+  const [custom, setCustom] = useState(false);
+  const [date, setDate] = useState(task.deadline && task.deadline >= today ? task.deadline : today);
+  const [clock, setClock] = useState(task.deadlineTime ?? "");
+  const [invalid, setInvalid] = useState(false);
+  return <Modal title="Перенести дело" theme={theme} close={close}>
+    <p className="sheet-summary">{task.text} · {[relativeDate(task.deadline, today), task.deadlineTime].filter(Boolean).join(", ")}</p>
+    <div className="move-options">
+      <button className="form-line line-button" disabled={busy} onClick={() => move(today)}><Img name="calendar" theme={theme} />На сегодня<Img name="next" theme={theme} /></button>
+      <button className="form-line line-button" disabled={busy} onClick={() => move(addDays(today, 1))}><Img name="calendar" theme={theme} />На завтра<Img name="next" theme={theme} /></button>
+      <button className="form-line line-button" aria-expanded={custom} onClick={() => setCustom(!custom)}><Img name="calendar" theme={theme} />Выбрать дату и время<Img name="next" theme={theme} /></button>
+    </div>
+    {custom && <form className="move-form" onSubmit={(event) => {
+      event.preventDefault();
+      const time = normalizeTime(clock);
+      if (time === null) setInvalid(true);
+      else move(date, time || null);
+    }}>
+      <label>Дата<input type="date" min={today} value={date} required onChange={(event) => setDate(event.currentTarget.value)} /></label>
+      <label>Время<input type="text" inputMode="numeric" aria-invalid={invalid} value={clock} placeholder="Не указано"
+        onChange={(event) => { setClock(event.currentTarget.value); setInvalid(false); }} maxLength={5} /></label>
+      {invalid && <p className="field-error" role="alert">Введите время от 00:00 до 23:59.</p>}
+      <PaperButton type="submit" disabled={busy}>Перенести</PaperButton>
+    </form>}
+  </Modal>;
+}
