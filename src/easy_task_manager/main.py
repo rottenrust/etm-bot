@@ -18,6 +18,7 @@ from easy_task_manager.config import (
     get_reminder_state_file_path,
     get_task_lists_file_path,
     get_tasks_file_path,
+    get_webapp_host,
     get_webapp_url,
 )
 from easy_task_manager.family_storage import JsonFamilyStorage
@@ -86,9 +87,10 @@ async def run() -> None:
             )
             web_runner = web.AppRunner(app, access_log=None)
             await web_runner.setup()
-            site = web.TCPSite(web_runner, "127.0.0.1", 8003)
+            host = get_webapp_host()
+            site = web.TCPSite(web_runner, host, 8003)
             await site.start()
-            logging.getLogger(__name__).info("mini_app_listening address=127.0.0.1 port=8003")
+            logging.getLogger(__name__).info("mini_app_listening address=%s port=8003", host)
         await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
     finally:
         if web_runner is not None:

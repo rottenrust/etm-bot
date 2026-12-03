@@ -21,6 +21,11 @@ def get_webapp_url() -> Optional[str]:
     return value
 
 
+def get_webapp_host() -> str:
+    """Return the address the Mini App HTTP server listens on."""
+    return os.getenv("WEBAPP_HOST", "").strip() or "127.0.0.1"
+
+
 def get_bot_token() -> str:
     """Load BOT_TOKEN from environment and validate it."""
     token = os.getenv("BOT_TOKEN", "").strip()

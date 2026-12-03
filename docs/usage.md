@@ -4,12 +4,13 @@
 
 ## Мини-приложение
 
-Интерфейс: React, TypeScript, Vite и CSS. API и собранные файлы обслуживает
-`aiohttp` в том же процессе, что бот и напоминания, на `127.0.0.1:8003`.
-Сервер запускается, когда задана переменная `WEBAPP_URL` с публичным HTTPS-адресом.
+Интерфейс использует React, TypeScript, Vite и CSS. API и собранные файлы
+обслуживает `aiohttp` в процессе бота, если задана переменная `WEBAPP_URL`
+с публичным HTTPS-адресом. По умолчанию сервер слушает `127.0.0.1:8003`.
+Чтобы указать другой адрес прослушивания, задайте `WEBAPP_HOST`.
 Открыть «Котик» можно через [Telegram-бота](https://t.me/easy_task_manager_bot). Адрес мини-приложения — [kotik.pavelmarchik.ru](https://kotik.pavelmarchik.ru).
 
-Сборка интерфейса из корня клонированного репозитория:
+Сборка интерфейса на Node.js 24 из корня репозитория
 
 ```bash
 cd web
@@ -17,8 +18,8 @@ npm ci
 npm run build
 ```
 
-После сборки `web/dist` должен быть рядом с `src`. Каталог сборки не хранится
-в Git. Для разработки `npm run dev` проксирует `/api` на локальный сервер.
+Готовый интерфейс находится в `web/dist`. Для разработки `npm run dev`
+проксирует `/api` на локальный сервер.
 Бот получает окружение штатным способом; приложение не исполняет `.env` как код.
 
 API принимает подписанный Telegram `initData` через заголовок
@@ -35,7 +36,6 @@ git clone https://github.com/rottenrust/etm-bot.git
 cd etm-bot
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip setuptools wheel
 python -m pip install -e .
 ```
 
@@ -151,22 +151,26 @@ export FAMILY_MEMBERS="123456789:User,987654321:Partner"
 
 ## Проверка тестов
 
-Тесты запускаются только на временных данных, включая файлы семей и состояния
-напоминаний. Не используйте файлы работающего бота:
+Установите зависимости для тестов и запустите их с временными файлами данных.
 
 ```bash
-kotik_test_dir="$(mktemp -d)"
-TASKS_FILE="$kotik_test_dir/tasks.json" \
-TASK_LISTS_FILE="$kotik_test_dir/task_lists.json" \
-FAMILIES_FILE="$kotik_test_dir/families.json" \
-REMINDER_STATE_FILE="$kotik_test_dir/reminder_state.json" \
-BOT_TOKEN= FAMILY_MEMBERS= WEBAPP_URL= \
-PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -p "test_*_unittest.py"
+.venv/bin/python -m pip install -e '.[dev]'
+(
+  kotik_test_dir="$(mktemp -d)" || exit 1
+  trap 'rm -rf -- "$kotik_test_dir"' EXIT
+  TASKS_FILE="$kotik_test_dir/tasks.json" \
+  TASK_LISTS_FILE="$kotik_test_dir/task_lists.json" \
+  FAMILIES_FILE="$kotik_test_dir/families.json" \
+  REMINDER_STATE_FILE="$kotik_test_dir/reminder_state.json" \
+  BOT_TOKEN= FAMILY_MEMBERS= WEBAPP_URL= \
+  .venv/bin/python -m pytest -q
+)
 ```
 
-Проверка интерфейса из каталога `web` после установки зависимостей командой `npm ci`:
+Проверка интерфейса из каталога `web`
 
 ```bash
+npm ci
 npm run build
 npx playwright install chromium
 npm run test:visual

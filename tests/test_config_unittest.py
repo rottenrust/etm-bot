@@ -11,8 +11,22 @@ from easy_task_manager.config import (
     get_other_family_chat_ids,
     get_reminder_state_file_path,
     get_task_lists_file_path,
+    get_webapp_host,
     is_family_chat,
 )
+
+
+class WebAppConfigTests(unittest.TestCase):
+    def test_webapp_host_defaults_to_loopback(self) -> None:
+        for environment in ({}, {"WEBAPP_HOST": ""}):
+            with self.subTest(environment=environment), patch.dict(
+                "os.environ", environment, clear=True
+            ):
+                self.assertEqual(get_webapp_host(), "127.0.0.1")
+
+    def test_webapp_host_uses_env_override(self) -> None:
+        with patch.dict("os.environ", {"WEBAPP_HOST": "0.0.0.0"}):
+            self.assertEqual(get_webapp_host(), "0.0.0.0")
 
 
 class FamilyConfigTests(unittest.TestCase):
