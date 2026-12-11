@@ -18,14 +18,24 @@ type Entry = "loading" | "no-family" | "onboarding" | "invite" | "ready";
 type Overlay = "month" | "add" | "details" | "edit" | "move" | "share";
 const emptyLists: Lists = { categories: [], missingPresets: [] };
 const onboardingKey = "kotik-onboarding-seen";
+const themeKey = "kotik-theme";
 
 function useTheme() {
   const preferred = useCallback((): Theme => window.Telegram?.WebApp?.colorScheme ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"), []);
-  const [theme, setTheme] = useState(preferred);
+  const [systemTheme, setSystemTheme] = useState(preferred);
+  const [selectedTheme, setSelectedTheme] = useState<Theme | null>(() => {
+    try {
+      const saved = localStorage.getItem(themeKey);
+      return saved === "light" || saved === "dark" ? saved : null;
+    } catch {
+      return null;
+    }
+  });
+  const theme = selectedTheme ?? systemTheme;
   useEffect(() => {
     const telegram = window.Telegram?.WebApp;
     const media = matchMedia("(prefers-color-scheme: dark)");
-    const update = () => setTheme(preferred());
+    const update = () => setSystemTheme(preferred());
     telegram?.onEvent?.("themeChanged", update);
     media.addEventListener("change", update);
     return () => {
@@ -43,11 +53,21 @@ function useTheme() {
       // Older Telegram clients may only accept their own theme colors.
     }
   }, [theme]);
-  return theme;
+
+  function toggleTheme() {
+    const next = theme === "light" ? "dark" : "light";
+    setSelectedTheme(next);
+    try {
+      localStorage.setItem(themeKey, next);
+    } catch {
+      // The selected theme still applies for this session.
+    }
+  }
+  return { theme, toggleTheme };
 }
 
 function App() {
-  const theme = useTheme();
+  const { theme, toggleTheme } = useTheme();
   const [entry, setEntry] = useState<Entry>("loading");
   const [view, setView] = useState<View>("home");
   const [helpBack, setHelpBack] = useState<View>("home");
@@ -367,7 +387,7 @@ function App() {
           });
         }} />}
       {mainPage && view === "home" && <>
-        <HomeHeader theme={theme} openCalendar={() => { setMonth(monthOf(date ?? today)); setOverlay("month"); }} />
+        <HomeHeader theme={theme} toggleTheme={toggleTheme} openCalendar={() => { setMonth(monthOf(date ?? today)); setOverlay("month"); }} />
         <WeekStrip start={weekStart} selected={date ?? today} theme={theme} marks={marks} change={setWeek} choose={pickDate} />
         {date ? <div className="home-date">
           <h2>{dateLabel(date, true)}</h2>

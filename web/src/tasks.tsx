@@ -1,6 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
-  addDays, monthOf, normalizeTime, relativeDate, reminderLabel, type Category, type Recurrence,
+  addDays, monthOf, normalizeTime, relativeDate, reminderLabel, timeMoscow, type Category, type Recurrence,
   type ReminderOffset, type Task, type TaskDraft, type Theme,
 } from "./model";
 import { categoryArt, Confirm, Img, Modal, MonthCalendar, PaperButton } from "./ui";
@@ -51,13 +51,90 @@ function DateField({ deadline, today, change, openCalendar, theme }: {
   </fieldset>;
 }
 
+const clockDigits = (value: number) => String(value).padStart(2, "0");
+
+function TimeWheel({ label, count, initial, value, change }: {
+  label: string; count: number; initial: number; value: number; change: (value: number) => void;
+}) {
+  const wheel = useRef<HTMLDivElement>(null);
+  const id = useId();
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      const current = wheel.current;
+      const rowHeight = current?.firstElementChild?.getBoundingClientRect().height;
+      if (current && rowHeight) current.scrollTop = initial * rowHeight;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [initial]);
+
+  function select(index: number) {
+    const bounded = Math.min(count - 1, Math.max(0, index));
+    const current = wheel.current;
+    const rowHeight = current?.firstElementChild?.getBoundingClientRect().height;
+    if (current && rowHeight) current.scrollTop = bounded * rowHeight;
+    change(bounded);
+  }
+
+  return <div className="time-wheel-column">
+    <span aria-hidden="true">{label}</span>
+    <div className="time-wheel" ref={wheel} role="listbox" aria-label={label} tabIndex={0}
+      aria-activedescendant={id + "-" + value}
+      onScroll={(event) => {
+        const current = event.currentTarget;
+        const rowHeight = current.firstElementChild?.getBoundingClientRect().height;
+        if (rowHeight) change(Math.min(count - 1, Math.max(0, Math.round(current.scrollTop / rowHeight))));
+      }}
+      onKeyDown={(event) => {
+        const keys: Record<string, number> = {
+          ArrowUp: value - 1, ArrowDown: value + 1, PageUp: value - 5, PageDown: value + 5, Home: 0, End: count - 1,
+        };
+        const index = keys[event.key];
+        if (typeof index !== "number") return;
+        event.preventDefault();
+        select(index);
+      }}>
+      {Array.from({ length: count }, (_, index) =>
+        <div className="time-wheel-option" key={index} id={id + "-" + index} role="option"
+          aria-selected={value === index} onClick={() => select(index)}>{clockDigits(index)}</div>
+      )}
+    </div>
+  </div>;
+}
+
+function TimePicker({ value, theme, close, choose }: {
+  value: string | null; theme: Theme; close: () => void; choose: (value: string | null) => void;
+}) {
+  const [initial] = useState(() => (value ?? timeMoscow()).split(":").map(Number));
+  const [hour, setHour] = useState(initial[0]);
+  const [minute, setMinute] = useState(initial[1]);
+  useEffect(() => {
+    const telegram = window.Telegram?.WebApp;
+    if (!telegram?.isVerticalSwipesEnabled || !telegram.isVersionAtLeast?.("7.7") || !telegram.disableVerticalSwipes || !telegram.enableVerticalSwipes) return;
+    telegram.disableVerticalSwipes();
+    return () => telegram.enableVerticalSwipes?.();
+  }, []);
+
+  return <Modal title="Выбрать время" theme={theme} close={close} centered>
+    <div className="time-wheels">
+      <TimeWheel label="Часы" count={24} initial={initial[0]} value={hour} change={setHour} />
+      <TimeWheel label="Минуты" count={60} initial={initial[1]} value={minute} change={setMinute} />
+    </div>
+    <div className="time-picker-actions">
+      <button className="secondary-button" type="button" onClick={() => choose(null)}>Без времени</button>
+      <PaperButton onClick={() => choose(clockDigits(hour) + ":" + clockDigits(minute))}>Готово</PaperButton>
+    </div>
+  </Modal>;
+}
+
 export function TaskForm({ task, defaultCategory, categories, today, theme, onSave, onDelete, close, busy, example }: {
   task: Task | null; defaultCategory: string; categories: Category[]; today: string; theme: Theme;
   onSave: (draft: TaskDraft) => void; onDelete?: () => void; close: () => void; busy: boolean; example?: string;
 }) {
   const [text, setText] = useState(task?.text ?? "");
   const [deadline, setDeadline] = useState<string | null>(task?.deadline ?? null);
-  const [clock, setClock] = useState(task?.deadlineTime ?? "");
+  const [clock, setClock] = useState(task?.deadlineTime ?? null);
+  const [timeOpen, setTimeOpen] = useState(false);
   const [recurrence, setRecurrence] = useState<Recurrence | null>(task?.recurrence ?? null);
   const [enabled, setEnabled] = useState(Boolean(task?.reminderEnabled && task.deadlineTime));
   const [offset, setOffset] = useState<ReminderOffset>(task?.reminderOffsetMinutes ?? (task ? 0 : 15));
@@ -65,15 +142,14 @@ export function TaskForm({ task, defaultCategory, categories, today, theme, onSa
   const [note, setNote] = useState(task?.note ?? "");
   const [noteOpen, setNoteOpen] = useState(Boolean(task?.note));
   const [menu, setMenu] = useState<"repeat" | "reminder" | "category" | null>(null);
-  const [validation, setValidation] = useState("");
   const [notificationHint, setNotificationHint] = useState("");
   const [confirm, setConfirm] = useState(false);
   const [calendarMonth, setCalendarMonth] = useState<string | null>(null);
-  const clockRef = useRef<HTMLInputElement>(null);
   const dateButtonRef = useRef<HTMLButtonElement>(null);
-  const normalized = normalizeTime(clock);
+  const timeButtonRef = useRef<HTMLButtonElement>(null);
+  const notificationTime = enabled && deadline && clock ? reminderLabel(deadline, clock, offset) : null;
   const draft: TaskDraft = {
-    text: text.trim(), deadline, deadlineTime: normalized || null, recurrence, reminderEnabled: enabled && Boolean(deadline && normalized),
+    text: text.trim(), deadline, deadlineTime: clock, recurrence, reminderEnabled: enabled && Boolean(deadline && clock),
     reminderOffsetMinutes: offset, listId, note: note.trim() || null,
   };
   const changed = !task || Object.entries(draft).some(([field, value]) => {
@@ -85,10 +161,9 @@ export function TaskForm({ task, defaultCategory, categories, today, theme, onSa
   function changeDate(value: string | null) {
     setDeadline(value);
     if (!value) {
-      setClock("");
+      setClock(null);
       setEnabled(false);
       setRecurrence(null);
-      setValidation("");
     }
   }
 
@@ -107,38 +182,28 @@ export function TaskForm({ task, defaultCategory, categories, today, theme, onSa
     closeDateCalendar();
   }
 
+  function closeTimePicker() {
+    setTimeOpen(false);
+    requestAnimationFrame(() => timeButtonRef.current?.focus({ preventScroll: true }));
+  }
+
   return <><Modal title={task ? "Редактировать дело" : "Добавить дело"} theme={theme} close={close}>
     <form className="task-form" onSubmit={(event) => {
       event.preventDefault();
-      if (normalized === null) {
-        setValidation("Введите время от 00:00 до 23:59.");
-        clockRef.current?.focus();
-      } else if (draft.text && changed && !busy) onSave(draft);
+      if (draft.text && changed && !busy) onSave(draft);
     }}>
       <label className="field-title" htmlFor="task-text">Что нужно сделать?</label>
       <input id="task-text" className="form-line title-input" placeholder="Например, полить цветы" maxLength={200} required
         value={text} onChange={(event) => setText(event.currentTarget.value)} />
       {example && !text && <button className="text-button training-example" type="button" onClick={() => { setText(example); setDeadline(today); }}>Подставить «{example}»</button>}
       <DateField deadline={deadline} today={today} change={changeDate} openCalendar={openDateCalendar} theme={theme} />
-      <label className="form-line line-button time-field" htmlFor="task-time">
-        <Img name="time" theme={theme} />Время
-        <input ref={clockRef} id="task-time" type="text" inputMode="numeric" autoComplete="off" maxLength={5} aria-label="Время" placeholder="Не указано"
-          value={clock} aria-invalid={Boolean(validation)} aria-describedby={validation ? "time-error" : undefined}
-          onChange={(event) => {
-            const value = event.currentTarget.value.replace(/[^\d:]/g, "").slice(0, 5);
-            if (value && !deadline) setDeadline(today);
-            if (!value) setEnabled(false);
-            setClock(value);
-            setValidation("");
-          }} onBlur={() => {
-            if (normalized === null) setValidation("Введите время от 00:00 до 23:59.");
-            else setClock(normalized);
-          }} />
-      </label>
-      {validation && <p className="field-error" id="time-error" role="alert">{validation}</p>}
+      <button ref={timeButtonRef} className="form-line line-button time-field" type="button" aria-haspopup="dialog"
+        aria-expanded={timeOpen} onClick={() => setTimeOpen(true)}>
+        <Img name="time" theme={theme} />Время<span>{clock ?? "Не указано"}</span>
+      </button>
       <ChoiceMenu theme={theme} label="Повтор" options={repeatOptions} value={recurrence} open={menu === "repeat"}
         onToggle={() => toggle("repeat")} disabled={!deadline} choose={(value) => { setRecurrence(value); setMenu(null); }} />
-      <button type="button" className="form-line line-button reminder-switch" aria-pressed={enabled} disabled={!deadline || !normalized} onClick={() => {
+      <button type="button" className="form-line line-button reminder-switch" aria-pressed={enabled} disabled={!deadline || !clock} onClick={() => {
         const telegram = window.Telegram?.WebApp;
         if (!enabled && !example && telegram?.initDataUnsafe?.user?.allows_write_to_pm === false) {
           telegram.requestWriteAccess?.((granted) => setNotificationHint(granted ? "" : "Чтобы получать уведомления лично, разреши боту писать тебе."));
@@ -146,10 +211,10 @@ export function TaskForm({ task, defaultCategory, categories, today, theme, onSa
         setEnabled(!enabled);
         if (enabled && menu === "reminder") setMenu(null);
       }}><Img name="bell" theme={theme} />Напомнить <span className="switch-track" /></button>
-      {enabled && deadline && normalized && <div className="reminder-settings">
+      {notificationTime && <div className="reminder-settings">
         <ChoiceMenu theme={theme} label="За сколько" options={reminderOptions} value={offset} open={menu === "reminder"}
           onToggle={() => toggle("reminder")} choose={(value) => { setOffset(value); setMenu(null); }} />
-        <small>Уведомление {reminderLabel(deadline, normalized, offset).includes(" в ") ? "" : "в "}{reminderLabel(deadline, normalized, offset)}</small>
+        <small>Уведомление {notificationTime.includes(" в ") ? "" : "в "}{notificationTime}</small>
         {notificationHint && <small role="status">{notificationHint}</small>}
       </div>}
       <p className="field-title category-label">Категория</p>
@@ -171,6 +236,15 @@ export function TaskForm({ task, defaultCategory, categories, today, theme, onSa
       minDate={deadline && deadline < today ? deadline : today} maxDate="9999-12-31"
       change={(offset) => setCalendarMonth(monthOf(calendarMonth, offset))}
       choose={chooseCalendarDate} today={() => chooseCalendarDate(today)} close={closeDateCalendar} />}
+    {timeOpen && <TimePicker value={clock} theme={theme} close={closeTimePicker} choose={(value) => {
+      if (value && !deadline) setDeadline(today);
+      if (!value) {
+        setEnabled(false);
+        if (menu === "reminder") setMenu(null);
+      }
+      setClock(value);
+      closeTimePicker();
+    }} />}
   </>;
 }
 

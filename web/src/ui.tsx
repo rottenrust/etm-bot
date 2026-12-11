@@ -175,10 +175,18 @@ export function MonthCalendar({ month, selected, theme, marks, minDate, maxDate,
   </Modal>;
 }
 
-export function HomeHeader({ openCalendar, theme }: { openCalendar: () => void; theme: Theme }) {
+export function HomeHeader({ openCalendar, theme, toggleTheme }: {
+  openCalendar: () => void; theme: Theme; toggleTheme: () => void;
+}) {
   return <header className="home-header">
     <h1>{greeting()},<br />как ваши ДЕЛА?</h1>
-    <button className="icon-btn" onClick={openCalendar} aria-label="Календарь"><Img name="calendar" theme={theme} /></button>
+    <div className="home-header-actions">
+      <button className="icon-btn theme-toggle" onClick={toggleTheme}
+        aria-label={theme === "light" ? "Включить тёмную тему" : "Включить светлую тему"}>
+        <Img name={theme === "light" ? "theme-moon" : "theme-sun"} />
+      </button>
+      <button className="icon-btn calendar-toggle" onClick={openCalendar} aria-label="Календарь"><Img name="calendar" theme={theme} /></button>
+    </div>
     <h2>Что дальше?</h2>
   </header>;
 }

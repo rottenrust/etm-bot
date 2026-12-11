@@ -52,6 +52,10 @@ declare global {
         ready?: () => void;
         expand?: () => void;
         close?: () => void;
+        isVersionAtLeast?: (version: string) => boolean;
+        isVerticalSwipesEnabled?: boolean;
+        disableVerticalSwipes?: () => void;
+        enableVerticalSwipes?: () => void;
         setHeaderColor?: (color: string) => void;
         setBackgroundColor?: (color: string) => void;
         openTelegramLink?: (url: string) => void;
@@ -94,6 +98,12 @@ const asIso = (date: Date) => date.toISOString().slice(0, 10);
 
 export function todayMoscow() {
   return iso.format(new Date());
+}
+
+export function timeMoscow() {
+  return new Intl.DateTimeFormat("ru-RU", {
+    timeZone: moscow, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(new Date());
 }
 
 export function greeting() {

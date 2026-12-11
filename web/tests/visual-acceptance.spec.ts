@@ -53,7 +53,9 @@ async function setup(page: Page, options: { theme?: Theme; empty?: boolean; onbo
       "const listeners = new Map();" +
       "window.Telegram = { WebApp: { initData: sessionStorage.getItem('test-telegram-data')," +
       "colorScheme: sessionStorage.getItem('test-telegram-scheme'), onEvent: (n,f) => listeners.set(n,f)," +
-      "offEvent: (n) => listeners.delete(n), ready(){}, expand(){} } };" +
+      "offEvent: (n) => listeners.delete(n), ready(){}, expand(){}, isVersionAtLeast: () => true," +
+      "isVerticalSwipesEnabled: true, disableVerticalSwipes(){ this.isVerticalSwipesEnabled = false; }," +
+      "enableVerticalSwipes(){ this.isVerticalSwipesEnabled = true; } } };" +
       "window.testTheme = (scheme) => { window.Telegram.WebApp.colorScheme = scheme; listeners.get('themeChanged')?.(); };",
     });
   });
@@ -218,7 +220,14 @@ test("creates, completes, edits, moves and deletes a task, preserving the catego
   await page.getByRole("button", { name: "Добавить дело" }).click();
   const form = dialog(page, "Добавить дело");
   await form.getByLabel("Что нужно сделать?").fill("Тестовое дело");
-  await form.getByLabel("Время", { exact: true }).pressSequentially("1830");
+  await form.getByRole("button", { name: /^Время/ }).click();
+  const timePicker = dialog(page, "Выбрать время");
+  const hours = timePicker.getByRole("listbox", { name: "Часы" });
+  await hours.press("End");
+  await hours.press("PageUp");
+  await timePicker.getByRole("listbox", { name: "Минуты" }).getByRole("option", { name: "30", exact: true }).click();
+  await timePicker.getByRole("button", { name: "Готово" }).click();
+  await expect(form.getByRole("button", { name: /^Время/ })).toContainText("18:30");
   await form.getByRole("button", { name: "Напомнить" }).click();
   await form.getByRole("button", { name: /За сколько/ }).click();
   await form.getByRole("button", { name: "За час" }).click();
@@ -341,7 +350,7 @@ test("supports family removal, invite code fallback and profile settings", async
   expect(state.self.heroId).toBe("hero-06");
 });
 
-test("keeps the edit draft on background refresh, rejects invalid time and fits narrow or wide layouts", async ({ page }) => {
+test("keeps the edit draft on background refresh and fits narrow or wide layouts", async ({ page }) => {
   const state = await setup(page);
   await page.getByRole("button", { name: "Созвон", exact: true }).click();
   await dialog(page, "Созвон").getByRole("button", { name: "Редактировать" }).click();
@@ -355,9 +364,13 @@ test("keeps the edit draft on background refresh, rejects invalid time and fits 
   state.tasks[0].text = "Переписано другим участником";
   await page.clock.runFor(6000);
   await expect(edit.getByLabel("Что нужно сделать?")).toHaveValue("Черновик");
-  await edit.getByLabel("Время", { exact: true }).fill("35:15");
-  await edit.getByRole("button", { name: "Сохранить изменения" }).click();
-  await expect(edit.getByRole("alert")).toBeVisible();
+  await edit.getByRole("button", { name: /^Время/ }).click();
+  const timePicker = dialog(page, "Выбрать время");
+  await expect(timePicker.getByRole("listbox", { name: "Часы" }).getByRole("option", { name: "18", selected: true })).toBeVisible();
+  await timePicker.getByRole("listbox", { name: "Часы" }).press("Home");
+  await page.keyboard.press("Escape");
+  await expect(timePicker).toHaveCount(0);
+  await expect(edit.getByRole("button", { name: /^Время/ })).toContainText("18:30");
   expect(state.taskWrites).toBe(0);
   for (const width of [320, 402, 1024]) {
     await page.setViewportSize({ width, height: 640 });
@@ -434,6 +447,95 @@ test.describe("touchscreen", () => {
     await expect.poll(() => state.lastTask).toMatchObject({ deadline: "2026-06-16", deadlineTime: null });
     expect(state.taskWrites).toBe(2);
   });
+});
+
+test("switches the theme manually and remembers the selection", async ({ page }) => {
+  await setup(page);
+  const moon = page.getByRole("button", { name: "Включить тёмную тему" });
+  const sun = page.getByRole("button", { name: "Включить светлую тему" });
+  const calendar = page.getByRole("button", { name: "Календарь" });
+  await expect(moon.locator("img")).toBeVisible();
+  const moonBox = (await moon.boundingBox())!;
+  const calendarBox = (await calendar.boundingBox())!;
+  expect(moonBox).toMatchObject({ width: 48, height: 48 });
+  expect(calendarBox.x - moonBox.x - moonBox.width).toBe(8);
+  await page.getByText("Выполнено · 2", { exact: true }).click();
+  await moon.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(sun.locator("img")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Тренировка", exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await sun.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  if (!process.env.KOTIK_TELEGRAM_SDK_PATH) {
+    await page.evaluate(() => (window as Window & { testTheme: (theme: string) => void }).testTheme("dark"));
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  }
+});
+
+test("scrolls hours and minutes, saves the selected time and can clear it", async ({ page }) => {
+  const state = await setup(page, { theme: "dark" });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.getByRole("button", { name: "Добавить дело" }).click();
+  const form = dialog(page, "Добавить дело");
+  await form.getByLabel("Что нужно сделать?").fill("Полить цветы");
+  const field = form.getByRole("button", { name: /^Время/ });
+  await field.click();
+  const picker = dialog(page, "Выбрать время");
+  const hours = picker.getByRole("listbox", { name: "Часы" });
+  const minutes = picker.getByRole("listbox", { name: "Минуты" });
+  await expect(hours.getByRole("option", { name: "13", selected: true })).toBeVisible();
+  await expect(minutes.getByRole("option", { name: "20", selected: true })).toBeVisible();
+  await hours.hover();
+  await page.mouse.wheel(0, 88);
+  await expect(hours.getByRole("option", { name: "15", selected: true })).toBeVisible();
+  await minutes.hover();
+  await page.mouse.wheel(0, -220);
+  await expect(minutes.getByRole("option", { name: "15", selected: true })).toBeVisible();
+  await capture(page, "dark-scrolling-time");
+  await picker.getByRole("button", { name: "Готово" }).click();
+  await expect(field).toContainText("15:15");
+  await expect(field).toBeFocused();
+  await expect(form.getByRole("button", { name: "Сегодня" })).toHaveAttribute("aria-pressed", "true");
+  await field.click();
+  await picker.getByRole("button", { name: "Без времени" }).click();
+  await expect(field).toContainText("Не указано");
+  await expect(form.getByRole("button", { name: "Напомнить" })).toBeDisabled();
+  await field.click();
+  await hours.press("Home");
+  await minutes.press("End");
+  await picker.getByRole("button", { name: "Готово" }).click();
+  await form.getByRole("button", { name: "Добавить дело" }).click();
+  await expect.poll(() => state.lastTask).toMatchObject({ deadline: today, deadlineTime: "00:59" });
+});
+
+test("scrolls the time wheel with a touch swipe", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 375, height: 667 }, isMobile: true, hasTouch: true });
+  try {
+    const page = await context.newPage();
+    await setup(page);
+    await page.getByRole("button", { name: "Добавить дело" }).tap();
+    await dialog(page, "Добавить дело").getByRole("button", { name: /^Время/ }).tap();
+    const picker = dialog(page, "Выбрать время");
+    const hours = picker.getByRole("listbox", { name: "Часы" });
+    await expect(hours.getByRole("option", { name: "13", selected: true })).toBeVisible();
+    expect(await page.evaluate(() => window.Telegram?.WebApp?.isVerticalSwipesEnabled)).toBe(false);
+    const previous = await hours.getAttribute("aria-activedescendant");
+    const box = (await hours.boundingBox())!;
+    const session = await context.newCDPSession(page);
+    const point = (fraction: number) => ({ x: box.x + box.width / 2, y: box.y + box.height * fraction });
+    await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point(.8)] });
+    for (const fraction of [.7, .6, .5, .4, .3]) {
+      await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [point(fraction)] });
+    }
+    await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await expect(hours).not.toHaveAttribute("aria-activedescendant", previous!);
+    await picker.getByRole("button", { name: "Готово" }).tap();
+    expect(await page.evaluate(() => window.Telegram?.WebApp?.isVerticalSwipesEnabled)).toBe(true);
+  } finally {
+    await context.close();
+  }
 });
 
 test("opens the first and last supported months for saved deadlines", async ({ page }) => {
