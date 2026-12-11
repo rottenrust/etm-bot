@@ -129,9 +129,11 @@ p { overflow-wrap: anywhere; }
 }
 .calendar-arrows strong { font: 700 22px/1.05 var(--heading); }
 .calendar-arrows .icon-btn img { width: 20px; height: 20px; }
+.calendar-arrows .icon-btn:disabled { opacity: .45; }
 .date-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px 2px; text-align: center; }
 .weekday { min-height: 24px; display: grid; align-items: center; color: var(--muted); font-size: 14px; }
 .date-cell { position: relative; min-width: 0; height: 43px; border-radius: 11px; font-size: 18px; text-align: center; }
+.date-cell:disabled { color: var(--muted); }
 .date-cell[aria-pressed="true"] { background: var(--yellow); color: var(--yellow-ink); padding-bottom: 0; }
 .date-dot { position: absolute; bottom: 7px; left: calc(50% - 2px); width: 4px; height: 4px; border-radius: 50%; background: var(--accent); }
 .date-cell[aria-pressed="true"] .date-dot { background: var(--yellow-ink); }
@@ -283,15 +285,13 @@ p { overflow-wrap: anywhere; }
 .line-button:disabled { opacity: .65; }
 .line-button > img:first-child:last-of-type { margin-left: 0; }
 
-.date-field { position: relative; min-width: 0; border: 0; margin: 16px 0 10px; padding: 0; }
+.date-field { min-width: 0; border: 0; margin: 16px 0 10px; padding: 0; }
 .date-field legend { margin-bottom: 8px; }
 .date-choices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; }
 .date-choices button { min-width: 0; background-position: center; min-height: 44px; padding: 2px; text-align: center; font-size: 14px; }
 .date-choices button[aria-pressed="true"] { background: var(--tape) center / 100% 38px no-repeat; color: var(--yellow-ink); }
 .date-field small { display: flex; align-items: center; gap: 7px; color: var(--muted); margin: 0 7px 5px; }
 .date-field small img { width: 16px; height: 16px; }
-.native-date { position: absolute; top: 30px; right: 0; height: 1px; width: 1px; opacity: 0; pointer-events: none; }
-.native-date.shown { position: static; height: 40px; width: 100%; opacity: 1; pointer-events: auto; }
 .time-field input { border: 0; min-width: 0; width: 106px; text-align: right; background: none; margin-left: auto; padding: 6px 0; }
 .time-field input::placeholder { color: var(--muted); }
 .field-error { color: var(--danger); font-size: 14px; margin: 5px 0; }

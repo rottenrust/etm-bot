@@ -271,11 +271,16 @@ test("calendar can browse weeks and months and reset to today", async ({ page })
 
 test("the tutorial task stays local and returning users keep their choice", async ({ page }) => {
   const state = await setup(page, { onboarding: true, empty: true });
+  await page.clock.setSystemTime(new Date("2026-06-10T10:20:00Z"));
   await expect(page.getByRole("heading", { name: "Добавь первое дело" })).toBeVisible();
   await capture(page, "light-onboarding-start");
   await page.getByRole("button", { name: "Добавить дело" }).click();
   const form = dialog(page, "Добавить дело");
   await form.getByRole("button", { name: /Подставить/ }).click();
+  await form.getByRole("button", { name: "Без срока" }).click();
+  await form.getByRole("button", { name: "Дата", exact: true }).click();
+  await dialog(page, "Выбрать дату").getByRole("button", { name: /12 мая$/ }).click();
+  await expect(form.getByText("12 мая", { exact: true })).toBeVisible();
   await form.getByRole("button", { name: "Добавить дело" }).click();
   await page.getByRole("button", { name: "Отметить выполненным: Покормить кота" }).click();
   await expect(page.getByText("Готово! Котик доволен.")).toBeVisible();
@@ -341,6 +346,11 @@ test("keeps the edit draft on background refresh, rejects invalid time and fits 
   await page.getByRole("button", { name: "Созвон", exact: true }).click();
   await dialog(page, "Созвон").getByRole("button", { name: "Редактировать" }).click();
   const edit = dialog(page, "Редактировать дело");
+  await edit.getByRole("button", { name: "Дата", exact: true }).click();
+  const calendar = dialog(page, "Выбрать дату");
+  await expect(calendar.getByRole("button", { name: /\b9 мая$/ })).toBeEnabled();
+  await expect(calendar.getByRole("button", { name: /\b8 мая$/ })).toBeDisabled();
+  await calendar.getByRole("button", { name: "Закрыть" }).click();
   await edit.getByLabel("Что нужно сделать?").fill("Черновик");
   state.tasks[0].text = "Переписано другим участником";
   await page.clock.runFor(6000);
@@ -375,18 +385,81 @@ test("live theme changes and help remain reachable", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Что дальше?" })).toBeVisible();
 });
 
-test("uses a visible field if the native date picker is unavailable", async ({ page }) => {
-  const state = await setup(page);
-  await page.evaluate(() => {
-    HTMLInputElement.prototype.showPicker = () => { throw new DOMException("Unavailable in this WebView"); };
+test.describe("touchscreen", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 360, height: 740 } });
+
+  test("opens and saves a task date if the native picker silently does nothing", async ({ page }) => {
+    const state = await setup(page);
+    await page.evaluate(() => { HTMLInputElement.prototype.showPicker = () => {}; });
+    await page.getByRole("button", { name: "Списки", exact: true }).tap();
+    await page.getByRole("button", { name: /Общий/ }).tap();
+    await page.getByRole("button", { name: "Добавить дело", exact: true }).tap();
+    const form = dialog(page, "Добавить дело");
+    const title = form.getByLabel("Что нужно сделать?");
+    const taskTitle = "Дело на выбранную дату";
+    await title.fill(taskTitle);
+    const dateButton = form.getByRole("button", { name: "Дата", exact: true });
+    const calendar = dialog(page, "Выбрать дату");
+
+    await dateButton.tap();
+    await expect(calendar).toBeVisible();
+    await expect(calendar.getByRole("button", { name: /\b9 мая$/ })).toBeDisabled();
+    await capture(page, "light-task-date-calendar");
+    await page.keyboard.press("Escape");
+    await expect(calendar).toBeHidden();
+    await expect(dateButton).toBeFocused();
+    await expect(title).toHaveValue(taskTitle);
+    await expect(form.getByRole("button", { name: "Без срока" })).toHaveAttribute("aria-pressed", "true");
+
+    await dateButton.tap();
+    await calendar.getByRole("button", { name: "Следующий месяц" }).tap();
+    await calendar.getByRole("button", { name: /15 июня$/ }).tap();
+    await expect(form.getByText("15 июня", { exact: true })).toBeVisible();
+    await expect(dateButton).toBeFocused();
+    expect(state.taskWrites).toBe(0);
+    const createRequest = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/tasks");
+    await form.getByRole("button", { name: "Добавить дело", exact: true }).tap();
+    await createRequest;
+    await expect.poll(() => state.lastTask).toMatchObject({ deadline: "2026-06-15", deadlineTime: null });
+
+    await page.getByRole("button", { name: taskTitle, exact: true }).tap();
+    await dialog(page, taskTitle).getByRole("button", { name: "Редактировать" }).tap();
+    const edit = dialog(page, "Редактировать дело");
+    await edit.getByRole("button", { name: "Дата", exact: true }).tap();
+    await expect(calendar.getByRole("button", { name: /15 июня$/ })).toHaveAttribute("aria-pressed", "true");
+    await calendar.getByRole("button", { name: /16 июня$/ }).tap();
+    const updateRequest = page.waitForRequest((request) => request.method() === "PATCH" && new URL(request.url()).pathname === "/api/tasks/100");
+    await edit.getByRole("button", { name: "Сохранить изменения" }).tap();
+    await updateRequest;
+    await expect.poll(() => state.lastTask).toMatchObject({ deadline: "2026-06-16", deadlineTime: null });
+    expect(state.taskWrites).toBe(2);
   });
-  await page.getByRole("button", { name: "Добавить дело" }).click();
-  const form = dialog(page, "Добавить дело");
-  await form.getByLabel("Что нужно сделать?").fill("Дело на выбранную дату");
-  await form.getByRole("button", { name: "Дата", exact: true }).click();
-  const dateField = form.getByLabel("Выберите дату");
-  await expect(dateField).toBeFocused();
-  await dateField.fill("2026-05-21");
-  await form.getByRole("button", { name: "Добавить дело" }).click();
-  await expect.poll(() => state.lastTask).toMatchObject({ deadline: "2026-05-21", deadlineTime: null });
+});
+
+test("opens the first and last supported months for saved deadlines", async ({ page }) => {
+  const state = await setup(page, { empty: true });
+  const cases = [
+    { title: "Последний срок", date: "9999-12-31", day: /\b31 декабря$/, arrow: "Следующий месяц" },
+    { title: "Первый срок", date: "0001-01-01", day: /\b1 января$/, arrow: "Предыдущий месяц" },
+  ];
+  state.tasks.push(...cases.map(({ title, date }, index) => sample(51 + index, title, date, null, "general")));
+  await page.getByRole("button", { name: "Списки", exact: true }).click();
+  await page.getByRole("button", { name: /Общий/ }).click();
+
+  for (const { title, day, arrow } of cases) {
+    await page.getByRole("button", { name: title, exact: true }).click();
+    const details = dialog(page, title);
+    await details.getByRole("button", { name: "Редактировать" }).click();
+    const edit = dialog(page, "Редактировать дело");
+    await edit.getByRole("button", { name: "Дата", exact: true }).click();
+    const calendar = dialog(page, "Выбрать дату");
+    const selected = calendar.getByRole("button", { name: day });
+    await expect(selected).toBeEnabled();
+    await expect(selected).toHaveAttribute("aria-pressed", "true");
+    await expect(calendar.getByRole("button", { name: arrow })).toBeDisabled();
+    await selected.click();
+    await expect(calendar).toBeHidden();
+    await edit.getByRole("button", { name: "Закрыть" }).click();
+    await details.getByRole("button", { name: "Закрыть" }).click();
+  }
 });

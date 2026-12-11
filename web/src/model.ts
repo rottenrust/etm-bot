@@ -123,15 +123,20 @@ export function monthOf(date: string, offset = 0) {
   return asIso(value);
 }
 
-export function monthRange(date: string): DateRange {
+export function monthRange(date: string, maxDate?: string): DateRange {
   const start = monthOf(date);
+  const from = addDays(start, -((asDate(start).getUTCDay() + 6) % 7));
+  if (maxDate && start === monthOf(maxDate)) return { from, to: maxDate };
   const end = addDays(monthOf(date, 1), -1);
-  return { from: addDays(start, -((asDate(start).getUTCDay() + 6) % 7)), to: addDays(end, (7 - asDate(end).getUTCDay()) % 7) };
+  return { from, to: addDays(end, (7 - asDate(end).getUTCDay()) % 7) };
 }
 
 export function datesBetween({ from, to }: DateRange) {
   const dates: string[] = [];
-  for (let cursor = from; cursor <= to; cursor = addDays(cursor, 1)) dates.push(cursor);
+  for (let cursor = from; cursor <= to; cursor = addDays(cursor, 1)) {
+    dates.push(cursor);
+    if (cursor === to) break;
+  }
   return dates;
 }
 

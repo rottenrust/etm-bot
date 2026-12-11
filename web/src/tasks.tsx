@@ -1,9 +1,9 @@
 import { useRef, useState } from "react";
 import {
-  addDays, normalizeTime, relativeDate, reminderLabel, type Category, type Recurrence,
+  addDays, monthOf, normalizeTime, relativeDate, reminderLabel, type Category, type Recurrence,
   type ReminderOffset, type Task, type TaskDraft, type Theme,
 } from "./model";
-import { categoryArt, Confirm, Img, Modal, PaperButton } from "./ui";
+import { categoryArt, Confirm, Img, Modal, MonthCalendar, PaperButton } from "./ui";
 
 const repeatOptions: { value: Recurrence | null; label: string }[] = [
   { value: null, label: "Не повторять" }, { value: "daily", label: "Каждый день" },
@@ -32,34 +32,21 @@ function ChoiceMenu<T extends string | number | null>({ label, options, value, o
   </div>;
 }
 
-function DateField({ deadline, today, change, theme }: { deadline: string | null; today: string; change: (value: string | null) => void; theme: Theme }) {
-  const [fallback, setFallback] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+function DateField({ deadline, today, change, openCalendar, theme }: {
+  deadline: string | null; today: string; change: (value: string | null) => void;
+  openCalendar: (button: HTMLButtonElement) => void; theme: Theme;
+}) {
   const tomorrow = addDays(today, 1);
   const custom = !!deadline && deadline !== today && deadline !== tomorrow;
-  function showPicker() {
-    try {
-      if (typeof inputRef.current?.showPicker === "function") {
-        inputRef.current.showPicker();
-        return;
-      }
-    } catch {
-      // Some mobile WebViews require interacting with the visible input.
-    }
-    setFallback(true);
-    requestAnimationFrame(() => inputRef.current?.focus());
-  }
   return <fieldset className="date-field">
     <legend>Когда?</legend>
     <div className="date-choices">
       <button type="button" aria-pressed={!deadline} onClick={() => change(null)}>Без срока</button>
       <button type="button" aria-pressed={deadline === today} onClick={() => change(today)}>Сегодня</button>
       <button type="button" aria-pressed={deadline === tomorrow} onClick={() => change(tomorrow)}>Завтра</button>
-      <button type="button" aria-pressed={custom} aria-describedby={custom ? "custom-date" : undefined} onClick={showPicker}>Дата</button>
+      <button type="button" aria-pressed={custom} aria-describedby={custom ? "custom-date" : undefined} aria-haspopup="dialog"
+        onClick={(event) => openCalendar(event.currentTarget)}>Дата</button>
     </div>
-    <input ref={inputRef} className={fallback ? "native-date shown" : "native-date"} type="date" aria-label="Выберите дату"
-      tabIndex={fallback ? 0 : -1} value={deadline ?? today} min={deadline && deadline < today ? deadline : today}
-      onChange={(event) => { if (event.currentTarget.value) change(event.currentTarget.value); }} />
     {custom && <small id="custom-date"><Img name="calendar" theme={theme} />{relativeDate(deadline, today)}</small>}
   </fieldset>;
 }
@@ -81,7 +68,9 @@ export function TaskForm({ task, defaultCategory, categories, today, theme, onSa
   const [validation, setValidation] = useState("");
   const [notificationHint, setNotificationHint] = useState("");
   const [confirm, setConfirm] = useState(false);
+  const [calendarMonth, setCalendarMonth] = useState<string | null>(null);
   const clockRef = useRef<HTMLInputElement>(null);
+  const dateButtonRef = useRef<HTMLButtonElement>(null);
   const normalized = normalizeTime(clock);
   const draft: TaskDraft = {
     text: text.trim(), deadline, deadlineTime: normalized || null, recurrence, reminderEnabled: enabled && Boolean(deadline && normalized),
@@ -103,7 +92,22 @@ export function TaskForm({ task, defaultCategory, categories, today, theme, onSa
     }
   }
 
-  return <Modal title={task ? "Редактировать дело" : "Добавить дело"} theme={theme} close={close}>
+  function openDateCalendar(button: HTMLButtonElement) {
+    dateButtonRef.current = button;
+    setCalendarMonth(monthOf(deadline ?? today));
+  }
+
+  function closeDateCalendar() {
+    setCalendarMonth(null);
+    requestAnimationFrame(() => dateButtonRef.current?.focus({ preventScroll: true }));
+  }
+
+  function chooseCalendarDate(date: string) {
+    changeDate(date);
+    closeDateCalendar();
+  }
+
+  return <><Modal title={task ? "Редактировать дело" : "Добавить дело"} theme={theme} close={close}>
     <form className="task-form" onSubmit={(event) => {
       event.preventDefault();
       if (normalized === null) {
@@ -115,7 +119,7 @@ export function TaskForm({ task, defaultCategory, categories, today, theme, onSa
       <input id="task-text" className="form-line title-input" placeholder="Например, полить цветы" maxLength={200} required
         value={text} onChange={(event) => setText(event.currentTarget.value)} />
       {example && !text && <button className="text-button training-example" type="button" onClick={() => { setText(example); setDeadline(today); }}>Подставить «{example}»</button>}
-      <DateField deadline={deadline} today={today} change={changeDate} theme={theme} />
+      <DateField deadline={deadline} today={today} change={changeDate} openCalendar={openDateCalendar} theme={theme} />
       <label className="form-line line-button time-field" htmlFor="task-time">
         <Img name="time" theme={theme} />Время
         <input ref={clockRef} id="task-time" type="text" inputMode="numeric" autoComplete="off" maxLength={5} aria-label="Время" placeholder="Не указано"
@@ -162,7 +166,12 @@ export function TaskForm({ task, defaultCategory, categories, today, theme, onSa
     {confirm && onDelete && <Confirm title="Удалить дело?" theme={theme} close={() => setConfirm(false)} busy={busy} confirm={onDelete}>
       {task?.text}
     </Confirm>}
-  </Modal>;
+  </Modal>
+    {calendarMonth && <MonthCalendar month={calendarMonth} selected={deadline} theme={theme}
+      minDate={deadline && deadline < today ? deadline : today} maxDate="9999-12-31"
+      change={(offset) => setCalendarMonth(monthOf(calendarMonth, offset))}
+      choose={chooseCalendarDate} today={() => chooseCalendarDate(today)} close={closeDateCalendar} />}
+  </>;
 }
 
 export function TaskDetails({ task, today, theme, edit, move, close }: {

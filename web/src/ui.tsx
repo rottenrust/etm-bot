@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, type ReactNode } from "react";
 import {
-  addDays, dateLabel, datesBetween, greeting, monthLabel, monthRange, relativeDate,
+  addDays, dateLabel, datesBetween, greeting, monthLabel, monthOf, monthRange, relativeDate,
   taskCount, weekLabel, type Category, type Member, type Task, type Theme,
 } from "./model";
 
@@ -126,27 +126,28 @@ export function Footer({ page, theme, done, empty, onLists, onAdd, onFamily }: {
 const sundayFirst = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
 const mondayFirst = [...sundayFirst.slice(1), sundayFirst[0]];
 
-function DateGrid({ days, dates, marks, selected, month, choose }: {
-  days: string[]; dates: string[]; marks: Set<string>; selected: string; month?: string; choose: (value: string) => void;
+function DateGrid({ days, dates, marks, selected, month, minDate, choose }: {
+  days: string[]; dates: string[]; marks?: Set<string>; selected: string | null; month?: string;
+  minDate?: string; choose: (value: string) => void;
 }) {
   return <div className="date-grid">
     {days.map((day) => <span className="weekday" key={day}>{day}</span>)}
     {dates.map((day) => month && day.slice(0, 7) !== month.slice(0, 7)
       ? <span key={day} />
-      : <button key={day} className="date-cell" aria-pressed={day === selected}
+      : <button key={day} className="date-cell" aria-pressed={day === selected} disabled={minDate !== undefined && day < minDate}
         aria-label={dateLabel(day, true)} onClick={() => choose(day)}>
-        {Number(day.slice(8))}{marks.has(day) && <i className="date-dot" />}
+        {Number(day.slice(8))}{marks?.has(day) && <i className="date-dot" />}
       </button>)}
   </div>;
 }
 
 function CalendarArrows({ theme, label, previous, next, unit }: {
-  theme: Theme; label: string; previous: () => void; next: () => void; unit: "week" | "month";
+  theme: Theme; label: string; previous?: () => void; next?: () => void; unit: "week" | "month";
 }) {
   return <div className="calendar-arrows">
-    <button className="icon-btn" aria-label={unit === "week" ? "Предыдущая неделя" : "Предыдущий месяц"} onClick={previous}><Img name="previous" theme={theme} /></button>
+    <button className="icon-btn" aria-label={unit === "week" ? "Предыдущая неделя" : "Предыдущий месяц"} onClick={previous} disabled={!previous}><Img name="previous" theme={theme} /></button>
     <strong>{label}</strong>
-    <button className="icon-btn" aria-label={unit === "week" ? "Следующая неделя" : "Следующий месяц"} onClick={next}><Img name="next" theme={theme} /></button>
+    <button className="icon-btn" aria-label={unit === "week" ? "Следующая неделя" : "Следующий месяц"} onClick={next} disabled={!next}><Img name="next" theme={theme} /></button>
   </div>;
 }
 
@@ -159,13 +160,17 @@ export function WeekStrip({ start, selected, theme, marks, change, choose }: {
   </section>;
 }
 
-export function MonthCalendar({ month, selected, theme, marks, change, choose, today, close }: {
-  month: string; selected: string; theme: Theme; marks: Set<string>; change: (offset: number) => void;
+export function MonthCalendar({ month, selected, theme, marks, minDate, maxDate, change, choose, today, close }: {
+  month: string; selected: string | null; theme: Theme; marks?: Set<string>; minDate?: string; maxDate?: string;
+  change: (offset: number) => void;
   choose: (date: string) => void; today: () => void; close: () => void;
 }) {
+  const previous = !minDate || month > monthOf(minDate) ? () => change(-1) : undefined;
+  const next = !maxDate || month < monthOf(maxDate) ? () => change(1) : undefined;
   return <Modal title="Выбрать дату" theme={theme} close={close} centered>
-    <CalendarArrows theme={theme} label={monthLabel(month)} unit="month" previous={() => change(-1)} next={() => change(1)} />
-    <DateGrid days={mondayFirst} dates={datesBetween(monthRange(month))} selected={selected} marks={marks} month={month} choose={choose} />
+    <CalendarArrows theme={theme} label={monthLabel(month)} unit="month" previous={previous} next={next} />
+    <DateGrid days={mondayFirst} dates={datesBetween(monthRange(month, maxDate))} selected={selected} marks={marks}
+      month={month} minDate={minDate} choose={choose} />
     <button className="secondary-button calendar-today" onClick={today}>Сегодня</button>
   </Modal>;
 }
